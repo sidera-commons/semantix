@@ -21,6 +21,12 @@ choices made for v0.
   `Tokenizer::from_file` and tokenize locally. The optional `hf-tokenizers`
   adapter is intentionally file-based and does not use the crate's HTTP
   feature. Source: [tokenizers API](https://docs.rs/tokenizers/0.23.1/tokenizers/tokenizer/struct.Tokenizer.html).
+- `tracing` `0.1.44` exposes spans as contextual periods of execution and its
+  `debug_span!` macro records structured fields without requiring a subscriber
+  to be installed by the library. `metrics` `0.24.6` exposes counter and
+  histogram handles through facade macros; the application chooses and
+  installs the recorder. Sources: [tracing spans](https://docs.rs/tracing/0.1.44/tracing/span/)
+  and [metrics counters](https://docs.rs/metrics/0.24.6/metrics/macro.counter.html).
 
 ## v0 decisions and bounds
 

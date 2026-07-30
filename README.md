@@ -30,3 +30,5 @@ See [model packages](docs/model-packages.md) and the [v0 research record](docs/r
 for the package format and verified integration assumptions.
 See [local benchmarks](docs/benchmarks.md) for the repeatable CPU and CUDA
 batching baseline.
+See [observability](docs/observability.md) for opt-in `tracing` and `metrics`
+integration in standalone applications.

@@ -11,6 +11,12 @@ description = "Backend-neutral contracts for the Semantix inference runtime"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+metrics = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
+
+[features]
+metrics = ["dep:metrics"]
+tracing = ["dep:tracing"]
 
 [lints]
 workspace = true
