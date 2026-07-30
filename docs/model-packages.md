@@ -90,6 +90,7 @@ shape = [1, 128, 768]
 cargo run -p semantix-cli -- inspect-onnx .\distilbert\distilbert_Opset18.onnx
 cargo run -p semantix-cli -- run .\distilbert "Semantix turns models into useful software."
 cargo run -p semantix-cli -- compare .\distilbert "Semantix turns models into useful software." "Semantix makes machine-learning models portable and usable."
+cargo run -p semantix-cli -- rank .\distilbert "Cheese smells bad." "The cheese has an unpleasant odor." "Brad is not here."
 ```
 
 `run` applies the model's fixed-length padding/truncation, determines the
@@ -97,3 +98,7 @@ declared ONNX types, mean-pools only non-padding token embeddings, and
 L2-normalizes the resulting 768-dimensional sentence vector. `compare` reports
 cosine similarity for two such vectors. This base model returns embeddings; it
 does not produce classification labels.
+
+`rank` embeds its query once, embeds each candidate, and prints candidates in
+descending cosine-similarity order. Equal scores retain the candidate order
+given on the command line.

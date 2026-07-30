@@ -7,7 +7,9 @@ use semantix_adapters::{HfTokenizerAdapter, TokenTensorType};
 use semantix_core::{
     OutputDecoder, RuntimeInput, SemanticResult, SemanticRuntime, SemanticValue, Tensor, TensorData,
 };
-use semantix_decoders::{MeanPoolingEmbeddingDecoder, TensorDecoder, cosine_similarity};
+use semantix_decoders::{
+    Embedder, MeanPoolingEmbeddingDecoder, TensorDecoder, cosine_similarity, rank_candidates,
+};
 use semantix_ort::{OrtExecutor, OrtTensorInfo, inspect_model};
 use semantix_package::ModelPackage;
 
@@ -44,6 +46,15 @@ enum Command {
         /// Second text to compare.
         right: String,
     },
+    /// Rank candidate texts by semantic similarity to one query.
+    Rank {
+        /// Directory containing `model.toml` and `tokenizer.json`.
+        package: PathBuf,
+        /// Text used as the semantic query.
+        query: String,
+        /// One or more texts to rank against the query.
+        candidates: Vec<String>,
+    },
     /// Validate a package and print its portable model descriptor.
     Inspect {
         /// Directory containing `model.toml`.
@@ -77,6 +88,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             left,
             right,
         } => compare_text(package, left, right)?,
+        Command::Rank {
+            package,
+            query,
+            candidates,
+        } => rank_text(package, &query, &candidates)?,
         Command::Inspect { package } => {
             let package = ModelPackage::load(package)?;
             println!(
@@ -139,12 +155,48 @@ fn compare_text(
     Ok(())
 }
 
+fn rank_text(
+    package_path: PathBuf,
+    query: &str,
+    candidates: &[String],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (runtime, model_id) = text_runtime(package_path)?;
+    let mut embedder = RuntimeEmbedder { runtime, model_id };
+    let ranked = rank_candidates(&mut embedder, query, candidates)?;
+    println!("model: {}", embedder.model_id);
+    println!();
+    for (index, candidate) in ranked.iter().enumerate() {
+        println!("{}. {:.2}  {}", index + 1, candidate.score, candidate.text);
+    }
+    Ok(())
+}
+
+struct RuntimeEmbedder {
+    runtime: SemanticRuntime,
+    model_id: String,
+}
+
+impl Embedder for RuntimeEmbedder {
+    fn embed(&mut self, text: &str) -> semantix_core::Result<Vec<f32>> {
+        let SemanticResult { value, .. } = self
+            .runtime
+            .execute(&self.model_id, RuntimeInput::Text(text.into()))?;
+        let SemanticValue::Embedding(embedding) = value else {
+            return Err(semantix_core::SemanticError::InvalidInput(
+                "`rank` requires the `embedding-mean-pool` decoder".into(),
+            ));
+        };
+        Ok(embedding.values)
+    }
+}
+
 fn execute_embedding(
     runtime: &SemanticRuntime,
     model_id: &str,
-    text: String,
+    text: impl Into<String>,
 ) -> Result<Vec<f32>, Box<dyn std::error::Error>> {
-    let SemanticResult { value, .. } = runtime.execute(model_id, RuntimeInput::Text(text))?;
+    let SemanticResult { value, .. } =
+        runtime.execute(model_id, RuntimeInput::Text(text.into()))?;
     let SemanticValue::Embedding(embedding) = value else {
         return Err("`compare` requires the `embedding-mean-pool` decoder".into());
     };

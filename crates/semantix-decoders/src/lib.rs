@@ -347,6 +347,62 @@ pub fn cosine_similarity(left: &[f32], right: &[f32]) -> Result<f32> {
     Ok(dot / denominator)
 }
 
+/// Produces embeddings for text that can be compared semantically.
+pub trait Embedder {
+    /// Embeds one text input into a dense vector.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the embedding cannot be produced.
+    fn embed(&mut self, text: &str) -> Result<Vec<f32>>;
+}
+
+/// One candidate ranked against a query.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RankedCandidate {
+    /// The original candidate text.
+    pub text: String,
+    /// Cosine similarity to the query embedding.
+    pub score: f32,
+}
+
+/// Embeds a query once, then ranks candidates by descending cosine similarity.
+///
+/// Equal scores retain their original candidate order.
+///
+/// # Errors
+///
+/// Returns an error when no candidates are supplied, embedding fails, cosine
+/// similarity is undefined, or a score is non-finite.
+pub fn rank_candidates<E: Embedder>(
+    embedder: &mut E,
+    query: &str,
+    candidates: &[String],
+) -> Result<Vec<RankedCandidate>> {
+    if candidates.is_empty() {
+        return Err(SemanticError::InvalidInput(
+            "rank requires at least one candidate".into(),
+        ));
+    }
+
+    let query_embedding = embedder.embed(query)?;
+    let mut ranked = Vec::with_capacity(candidates.len());
+    for text in candidates {
+        let score = cosine_similarity(&query_embedding, &embedder.embed(text)?)?;
+        if !score.is_finite() {
+            return Err(SemanticError::InvalidInput(
+                "rank produced a non-finite cosine similarity".into(),
+            ));
+        }
+        ranked.push(RankedCandidate {
+            text: text.clone(),
+            score,
+        });
+    }
+    ranked.sort_by(|left, right| right.score.total_cmp(&left.score));
+    Ok(ranked)
+}
+
 /// Decodes an `f32` output tensor as regression values.
 #[derive(Clone, Debug)]
 pub struct RegressionDecoder {
@@ -431,7 +487,24 @@ impl OutputDecoder for TensorDecoder {
 mod tests {
     use super::*;
     use semantix_core::{ModelDescriptor, ModelSource, Tensor, TensorData, TensorMap};
-    use std::{collections::BTreeMap, path::PathBuf};
+    use std::{
+        collections::{BTreeMap, VecDeque},
+        path::PathBuf,
+    };
+
+    struct FixedEmbedder {
+        embeddings: VecDeque<(&'static str, Vec<f32>)>,
+        calls: Vec<String>,
+    }
+
+    impl Embedder for FixedEmbedder {
+        fn embed(&mut self, text: &str) -> Result<Vec<f32>> {
+            self.calls.push(text.into());
+            let (expected, embedding) = self.embeddings.pop_front().expect("test embedding");
+            assert_eq!(text, expected);
+            Ok(embedding)
+        }
+    }
     fn context() -> DecodeContext<'static> {
         let model = Box::leak(Box::new(ModelDescriptor {
             id: "m".into(),
@@ -510,5 +583,68 @@ mod tests {
         assert!((values[0] - 0.6).abs() < 1e-6);
         assert!((values[1] - 0.8).abs() < 1e-6);
         assert!(cosine_similarity(&values, &values).unwrap() > 0.9999);
+    }
+
+    #[test]
+    fn fixed_retrieval_set_ranks_paraphrase_first_and_keeps_ties_stable() {
+        let query = "Cheese smells bad.";
+        let candidates = vec![
+            "Brad is not here.".into(),
+            "The cheese has an unpleasant odor.".into(),
+            "The server restarted.".into(),
+            "Another unrelated sentence.".into(),
+        ];
+        let mut embedder = FixedEmbedder {
+            embeddings: VecDeque::from([
+                (query, vec![1.0, 0.0]),
+                ("Brad is not here.", vec![0.0, 1.0]),
+                ("The cheese has an unpleasant odor.", vec![1.0, 0.0]),
+                ("The server restarted.", vec![0.5, 0.5]),
+                ("Another unrelated sentence.", vec![0.0, 1.0]),
+            ]),
+            calls: Vec::new(),
+        };
+
+        let ranked = rank_candidates(&mut embedder, query, &candidates).unwrap();
+
+        assert_eq!(
+            embedder.calls.iter().filter(|text| *text == query).count(),
+            1
+        );
+        assert_eq!(
+            ranked
+                .iter()
+                .map(|candidate| &candidate.text)
+                .collect::<Vec<_>>(),
+            vec![
+                "The cheese has an unpleasant odor.",
+                "The server restarted.",
+                "Brad is not here.",
+                "Another unrelated sentence.",
+            ]
+        );
+        assert!(ranked[0].score > ranked[1].score);
+        assert!((ranked[2].score - ranked[3].score).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn rank_rejects_empty_candidates_and_non_finite_scores() {
+        let mut empty_embedder = FixedEmbedder {
+            embeddings: VecDeque::new(),
+            calls: Vec::new(),
+        };
+        assert!(matches!(
+            rank_candidates(&mut empty_embedder, "query", &[]),
+            Err(SemanticError::InvalidInput(message)) if message == "rank requires at least one candidate"
+        ));
+
+        let mut non_finite_embedder = FixedEmbedder {
+            embeddings: VecDeque::from([("query", vec![f32::NAN]), ("candidate", vec![1.0])]),
+            calls: Vec::new(),
+        };
+        assert!(matches!(
+            rank_candidates(&mut non_finite_embedder, "query", &["candidate".into()]),
+            Err(SemanticError::InvalidInput(message)) if message == "rank produced a non-finite cosine similarity"
+        ));
     }
 }
