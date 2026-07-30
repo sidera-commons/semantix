@@ -9,6 +9,7 @@ description = "Reusable input adapters for Semantix"
 
 [dependencies]
 semantix-core = { path = "../semantix-core", version = "0.1.0" }
+serde_json.workspace = true
 
 [lints]
 workspace = true

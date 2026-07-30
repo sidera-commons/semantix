@@ -70,6 +70,7 @@ name = "semantix-adapters"
 version = "0.1.0"
 dependencies = [
  "semantix-core",
+ "serde_json",
 ]
 
 [[package]]
