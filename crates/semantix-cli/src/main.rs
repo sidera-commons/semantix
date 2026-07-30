@@ -165,18 +165,19 @@ fn text_runtime(
         .ok_or("model package must declare at least one output")?
         .name
         .clone();
-    let sequence_length = required_sequence_length(&registration)?;
+    let sequence_length = fixed_sequence_length(&registration)?;
     let input_contract = inspect_model(&registration.descriptor.source.path)?;
-    let (input_ids_type, attention_mask_type) = input_tensor_types(&input_contract.inputs)?;
-    let tokenizer = HfTokenizerAdapter::from_file_with_fixed_length(
-        package.root().join("tokenizer.json"),
-        sequence_length,
-    )
-    .map(|adapter| {
-        adapter
-            .with_tensor_names("input_ids", "attention_mask", None)
-            .with_tensor_types(input_ids_type, attention_mask_type)
-    })?;
+    let (input_ids_type, attention_mask_type, token_type_ids_name) =
+        input_tensor_types(&input_contract.inputs)?;
+    let tokenizer_path = package.root().join("tokenizer.json");
+    let tokenizer = match sequence_length {
+        Some(sequence_length) => {
+            HfTokenizerAdapter::from_file_with_fixed_length(tokenizer_path, sequence_length)?
+        }
+        None => HfTokenizerAdapter::from_file(tokenizer_path)?,
+    }
+    .with_tensor_names("input_ids", "attention_mask", token_type_ids_name)
+    .with_tensor_types(input_ids_type, attention_mask_type);
     let decoder: Arc<dyn OutputDecoder> = match decoder_name.as_str() {
         "tensor" => Arc::new(TensorDecoder::new(output)),
         "embedding-mean-pool" => {
@@ -194,7 +195,7 @@ fn text_runtime(
 
 fn input_tensor_types(
     inputs: &[OrtTensorInfo],
-) -> Result<(TokenTensorType, TokenTensorType), Box<dyn std::error::Error>> {
+) -> Result<(TokenTensorType, TokenTensorType, Option<String>), Box<dyn std::error::Error>> {
     let ids = inputs
         .iter()
         .find(|input| input.name == "input_ids")
@@ -203,7 +204,15 @@ fn input_tensor_types(
         .iter()
         .find(|input| input.name == "attention_mask")
         .ok_or("ONNX graph has no `attention_mask` input")?;
-    Ok((ort_token_type(ids)?, ort_token_type(mask)?))
+    let input_ids_type = ort_token_type(ids)?;
+    let token_type_ids_name = match inputs.iter().find(|input| input.name == "token_type_ids") {
+        Some(token_type_ids) if ort_token_type(token_type_ids)? != input_ids_type => {
+            return Err("`token_type_ids` must have the same numeric type as `input_ids`".into());
+        }
+        Some(token_type_ids) => Some(token_type_ids.name.clone()),
+        None => None,
+    };
+    Ok((input_ids_type, ort_token_type(mask)?, token_type_ids_name))
 }
 
 fn ort_token_type(input: &OrtTensorInfo) -> Result<TokenTensorType, Box<dyn std::error::Error>> {
@@ -218,20 +227,16 @@ fn ort_token_type(input: &OrtTensorInfo) -> Result<TokenTensorType, Box<dyn std:
     }
 }
 
-fn required_sequence_length(
+fn fixed_sequence_length(
     registration: &semantix_core::ModelRegistration,
-) -> Result<usize, Box<dyn std::error::Error>> {
+) -> Result<Option<usize>, Box<dyn std::error::Error>> {
     let input = registration
         .descriptor
         .inputs
         .iter()
         .find(|input| input.name == "input_ids")
         .ok_or("model package must declare an `input_ids` input")?;
-    input
-        .shape
-        .get(1)
-        .and_then(|dimension| *dimension)
-        .ok_or_else(|| "the `input_ids` sequence length must be fixed in model.toml".into())
+    Ok(input.shape.get(1).and_then(|dimension| *dimension))
 }
 
 fn print_tensor_summary(tensor: &Tensor, show: usize) {

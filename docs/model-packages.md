@@ -7,7 +7,10 @@ and requires the declared model asset to exist.
 Use [`scripts/download-hf-onnx-model.ps1`](../scripts/download-hf-onnx-model.ps1)
 to download a public or authenticated Hugging Face model, its `tokenizer.json`,
 and common metadata into a starter package. It leaves existing files untouched
-unless `-Force` is specified.
+unless `-Force` is specified. When run from this workspace, it automatically
+inspects the downloaded ONNX graph and writes `[[inputs]]` / `[[outputs]]` to
+the manifest. Use `-RefreshManifest` to update an existing manifest without
+downloading the model again.
 
 ```text
 topic-classifier/
@@ -27,11 +30,9 @@ format = "onnx"
 
 [[inputs]]
 name = "input_ids"
-shape = [1, null]
 
 [[inputs]]
 name = "attention_mask"
-shape = [1, null]
 
 [[outputs]]
 name = "logits"
@@ -40,6 +41,9 @@ shape = [1, 3]
 [metadata]
 labels = "technology,science,other"
 ```
+
+Omit `shape` when an ONNX graph has dynamic dimensions. TOML has no `null`
+literal; Semantix treats an omitted shape as unspecified.
 
 The command-line validator performs this package validation without loading or
 executing the model:

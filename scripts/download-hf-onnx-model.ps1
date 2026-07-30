@@ -54,7 +54,16 @@ param(
     [string[]]$AdditionalFile = @(),
 
     # Replace existing downloaded files and model.toml.
-    [switch]$Force
+    [switch]$Force,
+
+    # Regenerate model.toml from the downloaded ONNX graph without re-downloading files.
+    [switch]$RefreshManifest,
+
+    # Repository root used to invoke Semantix's ONNX inspector.
+    [string]$ProjectDirectory = (Split-Path -Parent $PSScriptRoot),
+
+    # Do not inspect the ONNX graph; write only a minimal starter manifest.
+    [switch]$SkipGraphInspection
 )
 
 Set-StrictMode -Version Latest
@@ -122,6 +131,54 @@ function Get-HubFile {
     }
 }
 
+function ConvertTo-TomlString {
+    param([Parameter(Mandatory)][string]$Value)
+
+    '"' + $Value.Replace('\', '\\').Replace('"', '\"') + '"'
+}
+
+function Get-GraphContract {
+    param([Parameter(Mandatory)][string]$ModelPath)
+
+    if ($SkipGraphInspection) { return $null }
+    if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+        Write-Warning 'Cargo is unavailable; writing a minimal model.toml without graph I/O declarations.'
+        return $null
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $ProjectDirectory 'Cargo.toml'))) {
+        Write-Warning "No Semantix Cargo workspace found at '$ProjectDirectory'; writing a minimal model.toml without graph I/O declarations."
+        return $null
+    }
+    Push-Location $ProjectDirectory
+    try {
+        $json = (& cargo run --quiet -p semantix-cli -- inspect-onnx $ModelPath 2>$null | Out-String)
+        if (-not $json.Trim()) { throw 'Semantix ONNX inspection did not return a model contract.' }
+        return $json | ConvertFrom-Json
+    } catch {
+        Write-Warning "Could not inspect the ONNX graph: $($_.Exception.Message). Writing a minimal model.toml."
+        return $null
+    } finally {
+        Pop-Location
+    }
+}
+
+function Add-IoSection {
+    param(
+        [Parameter(Mandatory)]$Items,
+        [Parameter(Mandatory)][string]$Section
+    )
+
+    foreach ($item in $Items) {
+        $manifestLines.Add('')
+        $manifestLines.Add("[[$Section]]")
+        $manifestLines.Add("name = $(ConvertTo-TomlString $item.name)")
+        $hasOnlyFixedDimensions = $item.shape.Count -gt 0 -and @($item.shape | Where-Object { $null -eq $_ }).Count -eq 0
+        if ($hasOnlyFixedDimensions) {
+            $manifestLines.Add("shape = [$($item.shape -join ', ')]")
+        }
+    }
+}
+
 Assert-SafeRelativePath $ModelFile
 foreach ($file in $AdditionalFile) { Assert-SafeRelativePath $file }
 
@@ -141,24 +198,31 @@ foreach ($file in @('config.json', 'tokenizer_config.json', 'special_tokens_map.
 }
 
 $manifestPath = Join-Path $packageRoot 'model.toml'
-if ((Test-Path -LiteralPath $manifestPath) -and -not $Force) {
+if ((Test-Path -LiteralPath $manifestPath) -and -not $Force -and -not $RefreshManifest) {
     Write-Host 'Keeping existing model.toml'
 } elseif ($PSCmdlet.ShouldProcess($manifestPath, 'Write starter Semantix package manifest')) {
-    $manifest = @"
-adapter = "hf-tokenizer"
-decoder = "$Decoder"
-
-[model]
-id = "$ModelId"
-version = "$ModelVersion"
-path = "$($ModelFile -replace '\\', '/')"
-format = "onnx"
-"@
-    Set-Content -LiteralPath $manifestPath -Value $manifest -NoNewline
-    Write-Host 'Wrote starter model.toml'
+    $contract = Get-GraphContract (Get-LocalPath $ModelFile)
+    $adapter = if ($NoTokenizer) { 'raw' } else { 'hf-tokenizer' }
+    $manifestLines = [System.Collections.Generic.List[string]]::new()
+    $manifestLines.Add("adapter = $(ConvertTo-TomlString $adapter)")
+    $manifestLines.Add("decoder = $(ConvertTo-TomlString $Decoder)")
+    $manifestLines.Add('')
+    $manifestLines.Add('[model]')
+    $manifestLines.Add("id = $(ConvertTo-TomlString $ModelId)")
+    $manifestLines.Add("version = $(ConvertTo-TomlString $ModelVersion)")
+    $manifestLines.Add("path = $(ConvertTo-TomlString ($ModelFile -replace '\\', '/'))")
+    $manifestLines.Add('format = "onnx"')
+    if ($contract) {
+        Add-IoSection -Items $contract.inputs -Section 'inputs'
+        Add-IoSection -Items $contract.outputs -Section 'outputs'
+        Write-Host 'Wrote model.toml with ONNX graph I/O declarations'
+    } else {
+        Write-Warning 'Wrote a minimal model.toml. Run inspect-onnx and add [[inputs]] and [[outputs]] before execution.'
+    }
+    Set-Content -LiteralPath $manifestPath -Value ($manifestLines -join [Environment]::NewLine) -NoNewline
 }
 
 Write-Host ''
-Write-Host 'Next, inspect the downloaded graph and add its I/O contract to model.toml:'
+Write-Host 'Inspect the downloaded graph if you need to review its I/O contract:'
 Write-Host "cargo run -p semantix-cli -- inspect-onnx `"$(Get-LocalPath $ModelFile)`""
 Write-Host "cargo run -p semantix-cli -- validate `"$packageRoot`""
