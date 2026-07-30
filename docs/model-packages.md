@@ -4,6 +4,11 @@ A Semantix package is a local directory containing `model.toml` and its model
 asset. The loader resolves the directory first, rejects paths that escape it,
 and requires the declared model asset to exist.
 
+Use [`scripts/download-hf-onnx-model.ps1`](../scripts/download-hf-onnx-model.ps1)
+to download a public or authenticated Hugging Face model, its `tokenizer.json`,
+and common metadata into a starter package. It leaves existing files untouched
+unless `-Force` is specified.
+
 ```text
 topic-classifier/
 ├── model.toml

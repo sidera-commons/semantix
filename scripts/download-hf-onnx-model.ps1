@@ -1,0 +1,164 @@
+<#
+.SYNOPSIS
+Downloads an ONNX model and its local Hugging Face tokenizer assets into a Semantix package directory.
+
+.EXAMPLE
+./scripts/download-hf-onnx-model.ps1 `
+  -Repository Xenova/all-MiniLM-L6-v2 `
+  -ModelFile onnx/model.onnx `
+  -OutputDirectory .\models\all-minilm-l6-v2 `
+  -ModelId all-minilm-l6-v2 `
+  -Decoder embedding-mean-pool
+
+.NOTES
+For a private or gated model, pass -Token $env:HF_TOKEN. The token is sent only
+as an HTTPS Authorization header and is never written to disk by this script.
+#>
+[CmdletBinding(SupportsShouldProcess)]
+param(
+    # Hugging Face model repository in owner/name form.
+    [Parameter(Mandatory)]
+    [ValidatePattern('^[^/\s]+/[^/\s]+$')]
+    [string]$Repository,
+
+    # Relative ONNX file path in the repository, such as onnx/model.onnx.
+    [Parameter(Mandatory)]
+    [string]$ModelFile,
+
+    # Destination Semantix package directory.
+    [Parameter(Mandatory)]
+    [string]$OutputDirectory,
+
+    # Identifier written to a newly generated model.toml.
+    [string]$ModelId = (Split-Path -Leaf $OutputDirectory),
+
+    # Version written to a newly generated model.toml.
+    [string]$ModelVersion = '0.1.0',
+
+    # Semantix decoder written to a newly generated model.toml.
+    [string]$Decoder = 'tensor',
+
+    # Hub revision: a branch, tag, or full commit SHA.
+    [string]$Revision = 'main',
+
+    # Optional Hugging Face access token for private or gated repositories.
+    [string]$Token,
+
+    # Skip tokenizer assets for non-text models or raw-tensor workflows.
+    [switch]$NoTokenizer,
+
+    # Fail if optional metadata files are unavailable.
+    [switch]$RequireMetadata,
+
+    # Additional relative files to download, such as onnx/model_quantized.onnx.
+    [string[]]$AdditionalFile = @(),
+
+    # Replace existing downloaded files and model.toml.
+    [switch]$Force
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+function Assert-SafeRelativePath {
+    param([Parameter(Mandatory)][string]$Path)
+
+    if ([System.IO.Path]::IsPathRooted($Path) -or $Path -match '(^|[\\/])\.\.([\\/]|$)') {
+        throw "Repository file path must be relative and must not contain '..': $Path"
+    }
+}
+
+function Get-HubUrl {
+    param([Parameter(Mandatory)][string]$RelativePath)
+
+    $encodedRevision = [System.Uri]::EscapeDataString($Revision)
+    $encodedPath = (($RelativePath -split '[\\/]') | ForEach-Object {
+        [System.Uri]::EscapeDataString($_)
+    }) -join '/'
+    "https://huggingface.co/$Repository/resolve/$encodedRevision/$encodedPath"
+}
+
+function Get-LocalPath {
+    param([Parameter(Mandatory)][string]$RelativePath)
+
+    Join-Path $packageRoot ($RelativePath -replace '/', [System.IO.Path]::DirectorySeparatorChar)
+}
+
+function Get-HubFile {
+    param(
+        [Parameter(Mandatory)][string]$RelativePath,
+        [Parameter(Mandatory)][bool]$Required
+    )
+
+    Assert-SafeRelativePath $RelativePath
+    $destination = Get-LocalPath $RelativePath
+    if ((Test-Path -LiteralPath $destination) -and -not $Force) {
+        Write-Host "Keeping existing $RelativePath"
+        return $true
+    }
+
+    $directory = Split-Path -Parent $destination
+    $url = Get-HubUrl $RelativePath
+    if (-not $PSCmdlet.ShouldProcess($destination, "Download $url")) {
+        return $false
+    }
+    New-Item -ItemType Directory -Force -Path $directory | Out-Null
+    $temporary = "$destination.partial"
+    try {
+        $request = @{ Uri = $url; OutFile = $temporary; MaximumRedirection = 10 }
+        if ($Token) { $request.Headers = @{ Authorization = "Bearer $Token" } }
+        Invoke-WebRequest @request
+        if (-not (Test-Path -LiteralPath $temporary) -or (Get-Item -LiteralPath $temporary).Length -eq 0) {
+            throw "Hugging Face returned an empty file for $RelativePath"
+        }
+        Move-Item -LiteralPath $temporary -Destination $destination -Force
+        Write-Host "Downloaded $RelativePath"
+        return $true
+    } catch {
+        Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue
+        if ($Required) { throw }
+        Write-Warning "Optional file '$RelativePath' was not downloaded: $($_.Exception.Message)"
+        return $false
+    }
+}
+
+Assert-SafeRelativePath $ModelFile
+foreach ($file in $AdditionalFile) { Assert-SafeRelativePath $file }
+
+$packageRoot = [System.IO.Path]::GetFullPath($OutputDirectory)
+if ($PSCmdlet.ShouldProcess($packageRoot, 'Create Semantix package directory')) {
+    New-Item -ItemType Directory -Force -Path $packageRoot | Out-Null
+}
+
+Get-HubFile -RelativePath $ModelFile -Required $true | Out-Null
+foreach ($file in $AdditionalFile) { Get-HubFile -RelativePath $file -Required $true | Out-Null }
+
+if (-not $NoTokenizer) {
+    Get-HubFile -RelativePath 'tokenizer.json' -Required $true | Out-Null
+}
+foreach ($file in @('config.json', 'tokenizer_config.json', 'special_tokens_map.json')) {
+    Get-HubFile -RelativePath $file -Required $RequireMetadata | Out-Null
+}
+
+$manifestPath = Join-Path $packageRoot 'model.toml'
+if ((Test-Path -LiteralPath $manifestPath) -and -not $Force) {
+    Write-Host 'Keeping existing model.toml'
+} elseif ($PSCmdlet.ShouldProcess($manifestPath, 'Write starter Semantix package manifest')) {
+    $manifest = @"
+adapter = "hf-tokenizer"
+decoder = "$Decoder"
+
+[model]
+id = "$ModelId"
+version = "$ModelVersion"
+path = "$($ModelFile -replace '\\', '/')"
+format = "onnx"
+"@
+    Set-Content -LiteralPath $manifestPath -Value $manifest -NoNewline
+    Write-Host 'Wrote starter model.toml'
+}
+
+Write-Host ''
+Write-Host 'Next, inspect the downloaded graph and add its I/O contract to model.toml:'
+Write-Host "cargo run -p semantix-cli -- inspect-onnx `"$(Get-LocalPath $ModelFile)`""
+Write-Host "cargo run -p semantix-cli -- validate `"$packageRoot`""
