@@ -43,6 +43,54 @@ impl ModelExecutor for OrtExecutor {
     }
 }
 
+/// An ONNX Runtime executor that requests the CUDA execution provider.
+///
+/// This type is available with the `cuda` feature. Loading still fails clearly
+/// when the host lacks the matching CUDA-enabled ONNX Runtime dependencies.
+#[cfg(feature = "cuda")]
+#[derive(Clone, Debug)]
+pub struct CudaOrtExecutor {
+    device_id: i32,
+}
+
+#[cfg(feature = "cuda")]
+impl CudaOrtExecutor {
+    /// Creates a CUDA executor for one CUDA device.
+    #[must_use]
+    pub fn new(device_id: i32) -> Self {
+        Self { device_id }
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl ModelExecutor for CudaOrtExecutor {
+    fn backend_name(&self) -> &str {
+        static BACKEND: &str = "onnx-runtime-cuda";
+        BACKEND
+    }
+
+    fn load(&self, descriptor: &ModelDescriptor) -> Result<Box<dyn LoadedModel>> {
+        if descriptor.source.format != "onnx" {
+            return Err(SemanticError::Backend(format!(
+                "ORT only supports `onnx` sources, not `{}`",
+                descriptor.source.format
+            )));
+        }
+        let provider = ort::ep::CUDA::default()
+            .with_device_id(self.device_id)
+            .build();
+        let session = ort::session::Session::builder()
+            .map_err(|error| ort_error(&error))?
+            .with_execution_providers([provider])
+            .map_err(|error| SemanticError::Backend(error.to_string()))?
+            .commit_from_file(&descriptor.source.path)
+            .map_err(|error| ort_error(&error))?;
+        Ok(Box::new(OrtModel {
+            session: Mutex::new(session),
+        }))
+    }
+}
+
 struct OrtModel {
     session: Mutex<ort::session::Session>,
 }
