@@ -2,7 +2,7 @@
 
 use semantix_core::{
     ClassificationResult, DecodeContext, EmbeddingResult, MultiLabelResult, OutputDecoder,
-    RankingResult, RegressionResult, Result, SemanticError, SemanticValue, TensorMap,
+    RankingResult, RegressionResult, Result, SemanticError, SemanticValue, TensorData, TensorMap,
     TokenLabelResult,
 };
 
@@ -207,6 +207,146 @@ impl OutputDecoder for EmbeddingDecoder {
     }
 }
 
+/// Pools token embeddings with an attention mask and optionally L2-normalizes the result.
+#[derive(Clone, Debug)]
+pub struct MeanPoolingEmbeddingDecoder {
+    output_name: String,
+    attention_mask_name: String,
+    normalize: bool,
+}
+
+impl MeanPoolingEmbeddingDecoder {
+    /// Creates a mean-pooling embedding decoder with L2 normalization enabled.
+    #[must_use]
+    pub fn new(output_name: impl Into<String>, attention_mask_name: impl Into<String>) -> Self {
+        Self {
+            output_name: output_name.into(),
+            attention_mask_name: attention_mask_name.into(),
+            normalize: true,
+        }
+    }
+
+    /// Sets whether the pooled embedding is L2-normalized.
+    #[must_use]
+    pub fn normalize(mut self, enabled: bool) -> Self {
+        self.normalize = enabled;
+        self
+    }
+}
+
+impl OutputDecoder for MeanPoolingEmbeddingDecoder {
+    fn decode(&self, outputs: &TensorMap, context: &DecodeContext<'_>) -> Result<SemanticValue> {
+        let hidden = outputs
+            .get(&self.output_name)
+            .ok_or_else(|| SemanticError::MissingTensor(self.output_name.clone()))?;
+        let [batch, sequence_length, hidden_size] = hidden.shape.as_slice() else {
+            return Err(SemanticError::InvalidTensor(
+                "mean pooling requires a [batch, sequence, hidden] output tensor".into(),
+            ));
+        };
+        if *batch != 1 || *sequence_length == 0 || *hidden_size == 0 {
+            return Err(SemanticError::InvalidTensor(
+                "mean pooling requires one non-empty sequence".into(),
+            ));
+        }
+        let mask = context
+            .inputs
+            .get(&self.attention_mask_name)
+            .ok_or_else(|| SemanticError::MissingTensor(self.attention_mask_name.clone()))?;
+        if mask.len() != *sequence_length {
+            return Err(SemanticError::InvalidTensor(format!(
+                "attention mask has {} values but output sequence has {sequence_length}",
+                mask.len()
+            )));
+        }
+        let hidden_values = hidden.f32_slice()?;
+        let mut pooled = vec![0.0; *hidden_size];
+        let mut count = 0.0_f32;
+        for (token_index, mask_value) in mask_values(mask).enumerate() {
+            if !mask_value {
+                continue;
+            }
+            let offset = token_index * hidden_size;
+            for (destination, source) in pooled
+                .iter_mut()
+                .zip(&hidden_values[offset..offset + hidden_size])
+            {
+                *destination += source;
+            }
+            count += 1.0;
+        }
+        if count == 0.0 {
+            return Err(SemanticError::InvalidInput(
+                "attention mask contains no active tokens".into(),
+            ));
+        }
+        for value in &mut pooled {
+            *value /= count;
+        }
+        if self.normalize {
+            l2_normalize(&mut pooled);
+        }
+        Ok(SemanticValue::Embedding(EmbeddingResult { values: pooled }))
+    }
+}
+
+fn mask_values(mask: &semantix_core::Tensor) -> impl Iterator<Item = bool> + '_ {
+    match &mask.data {
+        TensorData::F32(values) => {
+            Box::new(values.iter().map(|value| *value > 0.0)) as Box<dyn Iterator<Item = bool>>
+        }
+        TensorData::I64(values) => {
+            Box::new(values.iter().map(|value| *value != 0)) as Box<dyn Iterator<Item = bool>>
+        }
+        TensorData::U8(values) => {
+            Box::new(values.iter().map(|value| *value != 0)) as Box<dyn Iterator<Item = bool>>
+        }
+        TensorData::Bool(values) => {
+            Box::new(values.iter().copied()) as Box<dyn Iterator<Item = bool>>
+        }
+    }
+}
+
+/// L2-normalizes a vector in place; an all-zero vector is left unchanged.
+pub fn l2_normalize(values: &mut [f32]) {
+    let norm = values.iter().map(|value| value * value).sum::<f32>().sqrt();
+    if norm > 0.0 {
+        for value in values {
+            *value /= norm;
+        }
+    }
+}
+
+/// Computes cosine similarity between equal-length, non-zero vectors.
+///
+/// # Errors
+///
+/// Returns an error when dimensions differ or either vector has zero magnitude.
+pub fn cosine_similarity(left: &[f32], right: &[f32]) -> Result<f32> {
+    if left.len() != right.len() || left.is_empty() {
+        return Err(SemanticError::InvalidInput(
+            "cosine similarity requires equally sized non-empty vectors".into(),
+        ));
+    }
+    let (dot, left_norm, right_norm) = left.iter().zip(right).fold(
+        (0.0, 0.0, 0.0),
+        |(dot, left_norm, right_norm), (left, right)| {
+            (
+                dot + left * right,
+                left_norm + left * left,
+                right_norm + right * right,
+            )
+        },
+    );
+    let denominator = left_norm.sqrt() * right_norm.sqrt();
+    if denominator == 0.0 {
+        return Err(SemanticError::InvalidInput(
+            "cosine similarity is undefined for a zero vector".into(),
+        ));
+    }
+    Ok(dot / denominator)
+}
+
 /// Decodes an `f32` output tensor as regression values.
 #[derive(Clone, Debug)]
 pub struct RegressionDecoder {
@@ -290,7 +430,7 @@ impl OutputDecoder for TensorDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use semantix_core::{ModelDescriptor, ModelSource, Tensor, TensorData};
+    use semantix_core::{ModelDescriptor, ModelSource, Tensor, TensorData, TensorMap};
     use std::{collections::BTreeMap, path::PathBuf};
     fn context() -> DecodeContext<'static> {
         let model = Box::leak(Box::new(ModelDescriptor {
@@ -305,7 +445,12 @@ mod tests {
             metadata: BTreeMap::new(),
         }));
         let metadata = Box::leak(Box::new(BTreeMap::new()));
-        DecodeContext { model, metadata }
+        let inputs = Box::leak(Box::new(TensorMap::new()));
+        DecodeContext {
+            model,
+            metadata,
+            inputs,
+        }
     }
     #[test]
     fn classification_normalizes_logits() {
@@ -320,5 +465,50 @@ mod tests {
         assert!(
             matches!(value, SemanticValue::Classification(ClassificationResult { ref label, .. }) if label == "yes")
         );
+    }
+
+    #[test]
+    fn mean_pooling_ignores_padding_and_normalizes() {
+        let outputs = [(
+            "hidden".into(),
+            Tensor::new(
+                vec![1, 3, 2],
+                TensorData::F32(vec![3.0, 4.0, 0.0, 0.0, 9.0, 9.0]),
+            )
+            .unwrap(),
+        )]
+        .into();
+        let inputs = [(
+            "mask".into(),
+            Tensor::new(vec![1, 3], TensorData::F32(vec![1.0, 1.0, 0.0])).unwrap(),
+        )]
+        .into();
+        let model = ModelDescriptor {
+            id: "m".into(),
+            version: "1".into(),
+            source: ModelSource {
+                path: PathBuf::new(),
+                format: "test".into(),
+            },
+            inputs: vec![],
+            outputs: vec![],
+            metadata: BTreeMap::new(),
+        };
+        let metadata = BTreeMap::new();
+        let context = DecodeContext {
+            model: &model,
+            metadata: &metadata,
+            inputs: &inputs,
+        };
+        let value = MeanPoolingEmbeddingDecoder::new("hidden", "mask")
+            .decode(&outputs, &context)
+            .unwrap();
+        let SemanticValue::Embedding(EmbeddingResult { values }) = value else {
+            panic!("expected embedding");
+        };
+        assert_eq!(values.len(), 2);
+        assert!((values[0] - 0.6).abs() < 1e-6);
+        assert!((values[1] - 0.8).abs() < 1e-6);
+        assert!(cosine_similarity(&values, &values).unwrap() > 0.9999);
     }
 }

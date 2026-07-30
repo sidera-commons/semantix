@@ -90,6 +90,7 @@ impl SemanticRuntime {
         let context = DecodeContext {
             model: &model.registration.descriptor,
             metadata: &model.registration.descriptor.metadata,
+            inputs: &inputs,
         };
         let value = decoder.decode(&outputs, &context)?;
         Ok(SemanticResult {

@@ -56,7 +56,7 @@ package declaration:
 
 ```toml
 adapter = "hf-tokenizer"
-decoder = "tensor"
+decoder = "embedding-mean-pool"
 
 [model]
 id = "distilbert"
@@ -80,8 +80,11 @@ shape = [1, 128, 768]
 ```powershell
 cargo run -p semantix-cli -- inspect-onnx .\distilbert\distilbert_Opset18.onnx
 cargo run -p semantix-cli -- run .\distilbert "Semantix turns models into useful software."
+cargo run -p semantix-cli -- compare .\distilbert "Semantix turns models into useful software." "Semantix makes machine-learning models portable and usable."
 ```
 
 `run` applies the model's fixed-length padding/truncation, determines the
-declared ONNX types, and prints a concise raw-tensor summary. This base model
-returns token embeddings; it does not produce classification labels.
+declared ONNX types, mean-pools only non-padding token embeddings, and
+L2-normalizes the resulting 768-dimensional sentence vector. `compare` reports
+cosine similarity for two such vectors. This base model returns embeddings; it
+does not produce classification labels.

@@ -4,8 +4,10 @@ use std::{path::PathBuf, sync::Arc};
 
 use clap::{Parser, Subcommand};
 use semantix_adapters::{HfTokenizerAdapter, TokenTensorType};
-use semantix_core::{RuntimeInput, SemanticRuntime, SemanticValue, Tensor, TensorData};
-use semantix_decoders::TensorDecoder;
+use semantix_core::{
+    OutputDecoder, RuntimeInput, SemanticResult, SemanticRuntime, SemanticValue, Tensor, TensorData,
+};
+use semantix_decoders::{MeanPoolingEmbeddingDecoder, TensorDecoder, cosine_similarity};
 use semantix_ort::{OrtExecutor, OrtTensorInfo, inspect_model};
 use semantix_package::ModelPackage;
 
@@ -32,6 +34,15 @@ enum Command {
         /// Number of tensor values to display.
         #[arg(long, default_value_t = 12)]
         show: usize,
+    },
+    /// Compare two texts using an embedding model package.
+    Compare {
+        /// Directory containing `model.toml` and `tokenizer.json`.
+        package: PathBuf,
+        /// First text to compare.
+        left: String,
+        /// Second text to compare.
+        right: String,
     },
     /// Validate a package and print its portable model descriptor.
     Inspect {
@@ -61,6 +72,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             text,
             show,
         } => run_text(package, text, show)?,
+        Command::Compare {
+            package,
+            left,
+            right,
+        } => compare_text(package, left, right)?,
         Command::Inspect { package } => {
             let package = ModelPackage::load(package)?;
             println!(
@@ -85,9 +101,63 @@ fn run_text(
     text: String,
     show: usize,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let (runtime, model_id) = text_runtime(package_path)?;
+    let result = runtime.execute(&model_id, RuntimeInput::Text(text))?;
+    println!("model: {} {}", result.model_id, result.model_version);
+    println!("backend: {}", result.backend);
+    match result.value {
+        SemanticValue::Embedding(embedding) => {
+            println!("semantic output: embedding");
+            println!("dimensions: {}", embedding.values.len());
+            println!("normalized: true");
+            println!(
+                "values [first {}]: {:?}",
+                show.min(embedding.values.len()),
+                &embedding.values[..show.min(embedding.values.len())]
+            );
+        }
+        SemanticValue::Tensor(tensor) => print_tensor_summary(&tensor, show),
+        _ => return Err("the configured decoder returned an unsupported CLI result".into()),
+    }
+    Ok(())
+}
+
+fn compare_text(
+    package_path: PathBuf,
+    left: String,
+    right: String,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (runtime, model_id) = text_runtime(package_path)?;
+    let left = execute_embedding(&runtime, &model_id, left)?;
+    let right = execute_embedding(&runtime, &model_id, right)?;
+    println!("model: {model_id}");
+    println!("embedding dimensions: {}", left.len());
+    println!(
+        "cosine similarity: {:.6}",
+        cosine_similarity(&left, &right)?
+    );
+    Ok(())
+}
+
+fn execute_embedding(
+    runtime: &SemanticRuntime,
+    model_id: &str,
+    text: String,
+) -> Result<Vec<f32>, Box<dyn std::error::Error>> {
+    let SemanticResult { value, .. } = runtime.execute(model_id, RuntimeInput::Text(text))?;
+    let SemanticValue::Embedding(embedding) = value else {
+        return Err("`compare` requires the `embedding-mean-pool` decoder".into());
+    };
+    Ok(embedding.values)
+}
+
+fn text_runtime(
+    package_path: PathBuf,
+) -> Result<(SemanticRuntime, String), Box<dyn std::error::Error>> {
     let package = ModelPackage::load(package_path)?;
     let registration = package.registration().clone();
     let model_id = registration.descriptor.id.clone();
+    let decoder_name = registration.decoder.clone();
     let output = registration
         .descriptor
         .outputs
@@ -107,19 +177,19 @@ fn run_text(
             .with_tensor_names("input_ids", "attention_mask", None)
             .with_tensor_types(input_ids_type, attention_mask_type)
     })?;
+    let decoder: Arc<dyn OutputDecoder> = match decoder_name.as_str() {
+        "tensor" => Arc::new(TensorDecoder::new(output)),
+        "embedding-mean-pool" => {
+            Arc::new(MeanPoolingEmbeddingDecoder::new(output, "attention_mask"))
+        }
+        unsupported => return Err(format!("unsupported CLI decoder `{unsupported}`").into()),
+    };
     let runtime = SemanticRuntime::builder(Arc::new(OrtExecutor::new()))
         .register_adapter("hf-tokenizer", Arc::new(tokenizer))?
-        .register_decoder("tensor", Arc::new(TensorDecoder::new(output)))?
+        .register_decoder(decoder_name, decoder)?
         .register_model(registration)?
         .build()?;
-    let result = runtime.execute(&model_id, RuntimeInput::Text(text))?;
-    let SemanticValue::Tensor(tensor) = result.value else {
-        return Err("the `tensor` decoder unexpectedly returned another value".into());
-    };
-    println!("model: {} {}", result.model_id, result.model_version);
-    println!("backend: {}", result.backend);
-    print_tensor_summary(&tensor, show);
-    Ok(())
+    Ok((runtime, model_id))
 }
 
 fn input_tensor_types(

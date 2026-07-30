@@ -9,6 +9,8 @@ pub struct DecodeContext<'a> {
     pub model: &'a ModelDescriptor,
     /// Stable metadata from the package manifest.
     pub metadata: &'a BTreeMap<String, String>,
+    /// Input tensors produced by the adapter for this execution.
+    pub inputs: &'a TensorMap,
 }
 
 /// Converts raw model output tensors into a typed semantic value.
