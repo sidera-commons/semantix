@@ -15,5 +15,8 @@ tokenizers = { version = "0.23.1", default-features = false, features = ["fancy-
 [features]
 hf-tokenizers = ["dep:tokenizers"]
 
+[dev-dependencies]
+ahash = "0.8"
+
 [lints]
 workspace = true

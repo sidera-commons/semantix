@@ -1017,6 +1017,7 @@ dependencies = [
 name = "semantix-adapters"
 version = "0.1.0"
 dependencies = [
+ "ahash",
  "semantix-core",
  "serde_json",
  "tokenizers",

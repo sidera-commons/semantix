@@ -103,6 +103,24 @@ does not produce classification labels.
 descending cosine-similarity order. Equal scores retain the candidate order
 given on the command line.
 
+For dynamic-batch transformer models, `rank` batches candidates by default.
+The Hugging Face tokenizer pads each batch only to its longest sequence, then
+Semantix runs one ONNX execution and mean-pools one embedding per batch item.
+Set `--batch-size` to control the maximum batch size:
+
+```powershell
+cargo run --release -p semantix-cli -- rank .\models\all-minilm-l6-v2 `
+  "Cheese smells bad." `
+  "The cheese has an unpleasant odor." `
+  "Brad is not here." `
+  "The server restarted." `
+  --batch-size 32
+```
+
+Models with a fixed batch dimension are also accepted. Semantix uses that
+fixed size and pads only the final batch with a duplicate candidate, discarding
+the corresponding extra embeddings before ranking.
+
 ## Local baseline benchmark
 
 For a repeatable local baseline, use an embedding model package with the
@@ -112,12 +130,14 @@ fixed MiniLM-style benchmark corpus:
 cargo run --release -p semantix-cli -- benchmark .\models\all-minilm-l6-v2
 ```
 
-The command reports one model-load time and mean warm-operation times. Model
-load includes package, tokenizer, graph inspection, and ONNX Runtime session
-setup. Embedding and ranking include tokenization, ONNX execution, pooling,
-and normalization; `compare` is the vector-only cosine calculation. Pass
+The command reports one model-load time, separated tokenizer/inference/pooling
+timings for a single embedding, and both sequential (`batch 1`) and batched
+ranking timings. Model load includes package, tokenizer, graph inspection, and
+ONNX Runtime session setup; `compare` is the vector-only cosine calculation.
+Pass
 `--iterations 3` (or another positive count) to average each warm operation
-across repeated runs when recording a baseline.
+across repeated runs when recording a baseline. Use `--batch-size` to choose
+the batched ranking size (the default is 32).
 
 CUDA is opt-in. Build the CLI with its CUDA feature, then request the CUDA
 execution provider explicitly (device zero):

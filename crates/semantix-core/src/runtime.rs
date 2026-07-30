@@ -49,6 +49,14 @@ pub struct ExecutionTimings {
     pub output_decoding: Duration,
 }
 
+impl ExecutionTimings {
+    /// Returns the sum of all measured execution stages.
+    #[must_use]
+    pub fn total(&self) -> Duration {
+        self.input_adaptation + self.model_execution + self.output_decoding
+    }
+}
+
 /// A semantic result together with execution-stage timings.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProfiledSemanticResult {
@@ -327,11 +335,18 @@ mod tests {
             .unwrap()
             .build()
             .unwrap();
-        let result = runtime
-            .execute("sentiment", RuntimeInput::Tensors(TensorMap::new()))
+        let profiled = runtime
+            .execute_profiled("sentiment", RuntimeInput::Tensors(TensorMap::new()))
             .unwrap();
+        let result = profiled.result;
         assert_eq!(result.backend, "test");
         assert_eq!(result.model_id, "sentiment");
         assert!(matches!(result.value, SemanticValue::Classification(_)));
+        assert_eq!(
+            profiled.timings.total(),
+            profiled.timings.input_adaptation
+                + profiled.timings.model_execution
+                + profiled.timings.output_decoding
+        );
     }
 }

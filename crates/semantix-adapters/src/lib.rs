@@ -426,4 +426,42 @@ mod tests {
             .unwrap();
         assert_eq!(tensors["x"].shape, vec![2, 2]);
     }
+
+    #[cfg(feature = "hf-tokenizers")]
+    #[test]
+    fn batches_texts_with_dynamic_padding() {
+        use ahash::AHashMap;
+        use tokenizers::{
+            Tokenizer, models::wordlevel::WordLevel, pre_tokenizers::whitespace::WhitespaceSplit,
+        };
+
+        let vocab = AHashMap::from([
+            ("<unk>".to_string(), 0),
+            ("hello".to_string(), 1),
+            ("world".to_string(), 2),
+        ]);
+        let model = WordLevel::builder()
+            .vocab(vocab)
+            .unk_token("<unk>".into())
+            .build()
+            .unwrap();
+        let mut tokenizer = Tokenizer::new(model);
+        tokenizer.with_pre_tokenizer(Some(WhitespaceSplit));
+        tokenizer.with_padding(Some(tokenizers::PaddingParams::default()));
+        let adapter = HfTokenizerAdapter::from_tokenizer(tokenizer);
+
+        let tensors = adapter
+            .adapt(
+                &RuntimeInput::TextBatch(vec!["hello".into(), "hello world".into()]),
+                &descriptor(),
+            )
+            .unwrap();
+
+        assert_eq!(tensors["input_ids"].shape, vec![2, 2]);
+        assert_eq!(tensors["attention_mask"].shape, vec![2, 2]);
+        assert_eq!(
+            tensors["attention_mask"].data,
+            TensorData::I64(vec![1, 0, 1, 1])
+        );
+    }
 }

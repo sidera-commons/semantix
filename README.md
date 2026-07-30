@@ -28,3 +28,5 @@ never expose backend-specific APIs.
 See [the v0 project brief](docs/v0-project.md) for scope and architecture.
 See [model packages](docs/model-packages.md) and the [v0 research record](docs/research.md)
 for the package format and verified integration assumptions.
+See [local benchmarks](docs/benchmarks.md) for the repeatable CPU and CUDA
+batching baseline.

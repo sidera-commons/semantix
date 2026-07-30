@@ -9,8 +9,8 @@ use std::{
 use clap::{Parser, Subcommand, ValueEnum};
 use semantix_adapters::{HfTokenizerAdapter, TokenTensorType};
 use semantix_core::{
-    ModelExecutor, OutputDecoder, RuntimeInput, SemanticResult, SemanticRuntime, SemanticValue,
-    Tensor, TensorData,
+    ExecutionTimings, ModelExecutor, OutputDecoder, ProfiledSemanticResult, RuntimeInput,
+    SemanticResult, SemanticRuntime, SemanticValue, Tensor, TensorData,
 };
 use semantix_decoders::{
     Embedder, MeanPoolingEmbeddingDecoder, TensorDecoder, cosine_similarity, rank_candidates,
@@ -68,6 +68,9 @@ enum Command {
         /// Execution device to request from ONNX Runtime.
         #[arg(long, value_enum, default_value_t = ExecutionDevice::Cpu)]
         device: ExecutionDevice,
+        /// Maximum texts to embed in one ONNX execution.
+        #[arg(long, default_value_t = 32)]
+        batch_size: usize,
     },
     /// Measure local embedding, comparison, and retrieval performance.
     Benchmark {
@@ -79,6 +82,9 @@ enum Command {
         /// Execution device to request from ONNX Runtime.
         #[arg(long, value_enum, default_value_t = ExecutionDevice::Cpu)]
         device: ExecutionDevice,
+        /// Maximum texts to embed in one ONNX execution for batched ranking.
+        #[arg(long, default_value_t = 32)]
+        batch_size: usize,
     },
     /// Validate a package and print its portable model descriptor.
     Inspect {
@@ -129,12 +135,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             query,
             candidates,
             device,
-        } => rank_text(package, &query, &candidates, device)?,
+            batch_size,
+        } => rank_text(package, &query, &candidates, device, batch_size)?,
         Command::Benchmark {
             package,
             iterations,
             device,
-        } => benchmark_text(package, iterations, device)?,
+            batch_size,
+        } => benchmark_text(package, iterations, device, batch_size)?,
         Command::Inspect { package } => {
             let package = ModelPackage::load(package)?;
             println!(
@@ -160,7 +168,9 @@ fn run_text(
     show: usize,
     device: ExecutionDevice,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (runtime, model_id, _) = text_runtime(package_path, device)?;
+    let TextRuntime {
+        runtime, model_id, ..
+    } = text_runtime(package_path, device)?;
     let result = runtime.execute(&model_id, RuntimeInput::Text(text))?;
     println!("model: {} {}", result.model_id, result.model_version);
     println!("backend: {}", result.backend);
@@ -187,7 +197,12 @@ fn compare_text(
     right: String,
     device: ExecutionDevice,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (runtime, model_id, backend) = text_runtime(package_path, device)?;
+    let TextRuntime {
+        runtime,
+        model_id,
+        backend,
+        ..
+    } = text_runtime(package_path, device)?;
     let left = execute_embedding(&runtime, &model_id, left)?;
     let right = execute_embedding(&runtime, &model_id, right)?;
     println!("model: {model_id}");
@@ -205,12 +220,19 @@ fn rank_text(
     query: &str,
     candidates: &[String],
     device: ExecutionDevice,
+    batch_size: usize,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (runtime, model_id, backend) = text_runtime(package_path, device)?;
-    let mut embedder = RuntimeEmbedder { runtime, model_id };
+    let TextRuntime {
+        runtime,
+        model_id,
+        backend,
+        fixed_batch_size,
+    } = text_runtime(package_path, device)?;
+    let mut embedder = RuntimeEmbedder::new(runtime, model_id, batch_size, fixed_batch_size)?;
     let ranked = rank_candidates(&mut embedder, query, candidates)?;
     println!("model: {}", embedder.model_id);
     println!("backend: {backend}");
+    println!("batch size: {}", embedder.effective_batch_size());
     println!();
     for (index, candidate) in ranked.iter().enumerate() {
         println!("{}. {:.2}  {}", index + 1, candidate.score, candidate.text);
@@ -225,19 +247,25 @@ fn benchmark_text(
     package_path: PathBuf,
     iterations: usize,
     device: ExecutionDevice,
+    batch_size: usize,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if iterations == 0 {
         return Err("`--iterations` must be at least 1".into());
     }
 
     let load_started = Instant::now();
-    let (runtime, model_id, backend) = text_runtime(package_path, device)?;
+    let TextRuntime {
+        runtime,
+        model_id,
+        backend,
+        fixed_batch_size,
+    } = text_runtime(package_path, device)?;
     let load_time = load_started.elapsed();
 
     let query_embedding = execute_embedding(&runtime, &model_id, BENCHMARK_QUERY)?;
     let candidate_embedding = execute_embedding(&runtime, &model_id, BENCHMARK_CANDIDATE)?;
-    let embedding_time = mean_duration(iterations, || {
-        execute_embedding(&runtime, &model_id, BENCHMARK_QUERY)
+    let embedding_timings = mean_timings(iterations, || {
+        execute_embedding_profiled(&runtime, &model_id, BENCHMARK_QUERY).map(|(_, timings)| timings)
     })?;
     let compare_time = mean_duration(iterations, || {
         cosine_similarity(&query_embedding, &candidate_embedding)
@@ -246,12 +274,22 @@ fn benchmark_text(
 
     let candidates_100 = benchmark_candidates(100);
     let candidates_1_000 = benchmark_candidates(1_000);
-    let mut embedder = RuntimeEmbedder { runtime, model_id };
-    let rank_100_time = mean_duration(iterations, || {
+    let mut embedder = RuntimeEmbedder::new(runtime, model_id, 1, fixed_batch_size)?;
+    let rank_100_sequential_time = mean_duration(iterations, || {
         rank_candidates(&mut embedder, BENCHMARK_QUERY, &candidates_100)
             .map_err(|error| Box::new(error) as Box<dyn std::error::Error>)
     })?;
-    let rank_1_000_time = mean_duration(iterations, || {
+    let rank_1_000_sequential_time = mean_duration(iterations, || {
+        rank_candidates(&mut embedder, BENCHMARK_QUERY, &candidates_1_000)
+            .map_err(|error| Box::new(error) as Box<dyn std::error::Error>)
+    })?;
+    embedder.set_batch_size(batch_size)?;
+    let effective_batch_size = embedder.effective_batch_size();
+    let rank_100_batched_time = mean_duration(iterations, || {
+        rank_candidates(&mut embedder, BENCHMARK_QUERY, &candidates_100)
+            .map_err(|error| Box::new(error) as Box<dyn std::error::Error>)
+    })?;
+    let rank_1_000_batched_time = mean_duration(iterations, || {
         rank_candidates(&mut embedder, BENCHMARK_QUERY, &candidates_1_000)
             .map_err(|error| Box::new(error) as Box<dyn std::error::Error>)
     })?;
@@ -259,19 +297,46 @@ fn benchmark_text(
     println!("model: {}", embedder.model_id);
     println!("backend: {backend}");
     println!("iterations: {iterations}");
+    println!("batched rank size: {effective_batch_size}");
     println!();
     println!("Model load: {}", format_duration(load_time));
-    println!("Embedding: {}", format_duration(embedding_time));
-    println!("Compare: {}", format_duration(compare_time));
-    println!("Rank 100 candidates: {}", format_duration(rank_100_time));
     println!(
-        "Rank 1,000 candidates: {}",
-        format_duration(rank_1_000_time)
+        "Tokenizer: {}",
+        format_duration(embedding_timings.input_adaptation)
+    );
+    println!(
+        "Inference: {}",
+        format_duration(embedding_timings.model_execution)
+    );
+    println!(
+        "Pooling + normalization: {}",
+        format_duration(embedding_timings.output_decoding)
+    );
+    println!(
+        "Embedding total: {}",
+        format_duration(embedding_timings.total())
+    );
+    println!("Compare: {}", format_duration(compare_time));
+    println!(
+        "Rank 100 candidates (batch 1): {}",
+        format_duration(rank_100_sequential_time)
+    );
+    println!(
+        "Rank 100 candidates (batch {effective_batch_size}): {}",
+        format_duration(rank_100_batched_time)
+    );
+    println!(
+        "Rank 1,000 candidates (batch 1): {}",
+        format_duration(rank_1_000_sequential_time)
+    );
+    println!(
+        "Rank 1,000 candidates (batch {effective_batch_size}): {}",
+        format_duration(rank_1_000_batched_time)
     );
     println!();
     println!("Model load includes package, tokenizer, graph inspection, and ORT session setup.");
     println!(
-        "Embedding and ranking include tokenization, ONNX execution, pooling, and normalization."
+        "Embedding timing separates tokenizer adaptation, ONNX execution, and decoder pooling."
     );
     println!(
         "Compare measures cosine similarity only; warm operations are means of {iterations} run(s)."
@@ -281,7 +346,14 @@ fn benchmark_text(
 
 fn benchmark_candidates(count: usize) -> Vec<String> {
     (0..count)
-        .map(|index| format!("Candidate {index}: the cheese has an unpleasant odor."))
+        .map(|index| match index % 4 {
+            0 => format!("Candidate {index}: the cheese has an unpleasant odor."),
+            1 => format!("Candidate {index}: Brad is not here."),
+            2 => format!("Candidate {index}: the server restarted after maintenance."),
+            _ => format!(
+                "Candidate {index}: a detailed report describes an unrelated system event from yesterday."
+            ),
+        })
         .collect()
 }
 
@@ -289,13 +361,40 @@ fn mean_duration<T>(
     iterations: usize,
     mut operation: impl FnMut() -> Result<T, Box<dyn std::error::Error>>,
 ) -> Result<Duration, Box<dyn std::error::Error>> {
-    let divisor =
-        u32::try_from(iterations).map_err(|_| "`--iterations` cannot exceed 4,294,967,295")?;
+    let divisor = timing_divisor(iterations)?;
     let started = Instant::now();
     for _ in 0..iterations {
         operation()?;
     }
     Ok(started.elapsed() / divisor)
+}
+
+fn mean_timings(
+    iterations: usize,
+    mut operation: impl FnMut() -> Result<ExecutionTimings, Box<dyn std::error::Error>>,
+) -> Result<ExecutionTimings, Box<dyn std::error::Error>> {
+    let divisor = timing_divisor(iterations)?;
+    let mut input_adaptation = Duration::ZERO;
+    let mut model_execution = Duration::ZERO;
+    let mut output_decoding = Duration::ZERO;
+    for _ in 0..iterations {
+        let timings = operation()?;
+        input_adaptation += timings.input_adaptation;
+        model_execution += timings.model_execution;
+        output_decoding += timings.output_decoding;
+    }
+    Ok(ExecutionTimings {
+        input_adaptation: input_adaptation / divisor,
+        model_execution: model_execution / divisor,
+        output_decoding: output_decoding / divisor,
+    })
+}
+
+fn timing_divisor(iterations: usize) -> Result<u32, Box<dyn std::error::Error>> {
+    if iterations == 0 {
+        return Err("`--iterations` must be at least 1".into());
+    }
+    u32::try_from(iterations).map_err(|_| "`--iterations` cannot exceed 4,294,967,295".into())
 }
 
 fn format_duration(duration: Duration) -> String {
@@ -307,9 +406,49 @@ fn format_duration(duration: Duration) -> String {
     }
 }
 
+struct TextRuntime {
+    runtime: SemanticRuntime,
+    model_id: String,
+    backend: String,
+    fixed_batch_size: Option<usize>,
+}
+
 struct RuntimeEmbedder {
     runtime: SemanticRuntime,
     model_id: String,
+    batch_size: usize,
+    fixed_batch_size: Option<usize>,
+}
+
+impl RuntimeEmbedder {
+    fn new(
+        runtime: SemanticRuntime,
+        model_id: String,
+        batch_size: usize,
+        fixed_batch_size: Option<usize>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        if batch_size == 0 {
+            return Err("`--batch-size` must be at least 1".into());
+        }
+        Ok(Self {
+            runtime,
+            model_id,
+            batch_size,
+            fixed_batch_size,
+        })
+    }
+
+    fn set_batch_size(&mut self, batch_size: usize) -> Result<(), Box<dyn std::error::Error>> {
+        if batch_size == 0 {
+            return Err("`--batch-size` must be at least 1".into());
+        }
+        self.batch_size = batch_size;
+        Ok(())
+    }
+
+    fn effective_batch_size(&self) -> usize {
+        self.fixed_batch_size.unwrap_or(self.batch_size)
+    }
 }
 
 impl Embedder for RuntimeEmbedder {
@@ -323,6 +462,38 @@ impl Embedder for RuntimeEmbedder {
             ));
         };
         Ok(embedding.values)
+    }
+
+    fn embed_batch(&mut self, texts: &[String]) -> semantix_core::Result<Vec<Vec<f32>>> {
+        if texts.is_empty() {
+            return Err(semantix_core::SemanticError::InvalidInput(
+                "text batch cannot be empty".into(),
+            ));
+        }
+        let batch_size = self.effective_batch_size();
+        let mut embeddings = Vec::with_capacity(texts.len());
+        for chunk in texts.chunks(batch_size) {
+            let expected = chunk.len();
+            let mut batch = chunk.to_vec();
+            if let Some(fixed_batch_size) = self.fixed_batch_size
+                && batch.len() < fixed_batch_size
+            {
+                let padding_text = batch.last().cloned().expect("non-empty candidate chunk");
+                batch.resize(fixed_batch_size, padding_text);
+            }
+            let model_input_count = batch.len();
+            let values = execute_embeddings(&self.runtime, &self.model_id, batch)
+                .map_err(|error| semantix_core::SemanticError::InvalidInput(error.to_string()))?;
+            if values.len() != model_input_count {
+                return Err(semantix_core::SemanticError::InvalidInput(format!(
+                    "batch execution returned {} embeddings for {} model inputs",
+                    values.len(),
+                    model_input_count
+                )));
+            }
+            embeddings.extend(values.into_iter().take(expected));
+        }
+        Ok(embeddings)
     }
 }
 
@@ -339,10 +510,42 @@ fn execute_embedding(
     Ok(embedding.values)
 }
 
+fn execute_embedding_profiled(
+    runtime: &SemanticRuntime,
+    model_id: &str,
+    text: impl Into<String>,
+) -> Result<(Vec<f32>, ExecutionTimings), Box<dyn std::error::Error>> {
+    let ProfiledSemanticResult {
+        result: SemanticResult { value, .. },
+        timings,
+    } = runtime.execute_profiled(model_id, RuntimeInput::Text(text.into()))?;
+    let SemanticValue::Embedding(embedding) = value else {
+        return Err("`benchmark` requires the `embedding-mean-pool` decoder".into());
+    };
+    Ok((embedding.values, timings))
+}
+
+fn execute_embeddings(
+    runtime: &SemanticRuntime,
+    model_id: &str,
+    texts: Vec<String>,
+) -> Result<Vec<Vec<f32>>, Box<dyn std::error::Error>> {
+    let SemanticResult { value, .. } = runtime.execute(model_id, RuntimeInput::TextBatch(texts))?;
+    embedding_values(value)
+}
+
+fn embedding_values(value: SemanticValue) -> Result<Vec<Vec<f32>>, Box<dyn std::error::Error>> {
+    match value {
+        SemanticValue::Embedding(embedding) => Ok(vec![embedding.values]),
+        SemanticValue::Embeddings(embeddings) => Ok(embeddings.values),
+        _ => Err("`rank` requires the `embedding-mean-pool` decoder".into()),
+    }
+}
+
 fn text_runtime(
     package_path: PathBuf,
     device: ExecutionDevice,
-) -> Result<(SemanticRuntime, String, String), Box<dyn std::error::Error>> {
+) -> Result<TextRuntime, Box<dyn std::error::Error>> {
     let executor = executor_for(device)?;
     let backend = executor.backend_name().to_owned();
     let package = ModelPackage::load(package_path)?;
@@ -360,6 +563,7 @@ fn text_runtime(
     let input_contract = inspect_model(&registration.descriptor.source.path)?;
     let (input_ids_type, attention_mask_type, token_type_ids_name) =
         input_tensor_types(&input_contract.inputs)?;
+    let fixed_batch_size = fixed_input_batch_size(&input_contract.inputs)?;
     let tokenizer_path = package.root().join("tokenizer.json");
     let tokenizer = match sequence_length {
         Some(sequence_length) => {
@@ -381,7 +585,12 @@ fn text_runtime(
         .register_decoder(decoder_name, decoder)?
         .register_model(registration)?
         .build()?;
-    Ok((runtime, model_id, backend))
+    Ok(TextRuntime {
+        runtime,
+        model_id,
+        backend,
+        fixed_batch_size,
+    })
 }
 
 #[allow(clippy::unnecessary_wraps)] // The non-CUDA build rejects CUDA before model loading.
@@ -423,6 +632,31 @@ fn input_tensor_types(
         None => None,
     };
     Ok((input_ids_type, ort_token_type(mask)?, token_type_ids_name))
+}
+
+fn fixed_input_batch_size(
+    inputs: &[OrtTensorInfo],
+) -> Result<Option<usize>, Box<dyn std::error::Error>> {
+    let mut dimensions = Vec::new();
+    for name in ["input_ids", "attention_mask", "token_type_ids"] {
+        let Some(input) = inputs.iter().find(|input| input.name == name) else {
+            continue;
+        };
+        dimensions.push(
+            input
+                .shape
+                .first()
+                .copied()
+                .ok_or_else(|| format!("ONNX input `{name}` has no batch dimension"))?,
+        );
+    }
+    let Some(first) = dimensions.first().copied() else {
+        return Err("ONNX graph has no transformer text inputs".into());
+    };
+    if dimensions.iter().any(|dimension| *dimension != first) {
+        return Err("transformer inputs must declare matching batch dimensions".into());
+    }
+    Ok(first)
 }
 
 fn ort_token_type(input: &OrtTensorInfo) -> Result<TokenTensorType, Box<dyn std::error::Error>> {
