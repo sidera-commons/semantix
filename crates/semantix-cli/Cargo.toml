@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 description = "Command-line utilities for Semantix model packages"
 
+[features]
+cuda = ["semantix-ort/cuda"]
+
 [[bin]]
 name = "semantix"
 path = "src/main.rs"

@@ -6,10 +6,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use semantix_adapters::{HfTokenizerAdapter, TokenTensorType};
 use semantix_core::{
-    OutputDecoder, RuntimeInput, SemanticResult, SemanticRuntime, SemanticValue, Tensor, TensorData,
+    ModelExecutor, OutputDecoder, RuntimeInput, SemanticResult, SemanticRuntime, SemanticValue,
+    Tensor, TensorData,
 };
 use semantix_decoders::{
     Embedder, MeanPoolingEmbeddingDecoder, TensorDecoder, cosine_similarity, rank_candidates,
@@ -40,6 +41,9 @@ enum Command {
         /// Number of tensor values to display.
         #[arg(long, default_value_t = 12)]
         show: usize,
+        /// Execution device to request from ONNX Runtime.
+        #[arg(long, value_enum, default_value_t = ExecutionDevice::Cpu)]
+        device: ExecutionDevice,
     },
     /// Compare two texts using an embedding model package.
     Compare {
@@ -49,6 +53,9 @@ enum Command {
         left: String,
         /// Second text to compare.
         right: String,
+        /// Execution device to request from ONNX Runtime.
+        #[arg(long, value_enum, default_value_t = ExecutionDevice::Cpu)]
+        device: ExecutionDevice,
     },
     /// Rank candidate texts by semantic similarity to one query.
     Rank {
@@ -58,6 +65,9 @@ enum Command {
         query: String,
         /// One or more texts to rank against the query.
         candidates: Vec<String>,
+        /// Execution device to request from ONNX Runtime.
+        #[arg(long, value_enum, default_value_t = ExecutionDevice::Cpu)]
+        device: ExecutionDevice,
     },
     /// Measure local embedding, comparison, and retrieval performance.
     Benchmark {
@@ -66,6 +76,9 @@ enum Command {
         /// Number of times to run each warm operation before averaging.
         #[arg(long, default_value_t = 1)]
         iterations: usize,
+        /// Execution device to request from ONNX Runtime.
+        #[arg(long, value_enum, default_value_t = ExecutionDevice::Cpu)]
+        device: ExecutionDevice,
     },
     /// Validate a package and print its portable model descriptor.
     Inspect {
@@ -78,6 +91,15 @@ enum Command {
         package: PathBuf,
     },
 }
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum ExecutionDevice {
+    /// Use ONNX Runtime's CPU execution provider.
+    Cpu,
+    /// Use the CUDA execution provider on device zero.
+    Cuda,
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     match Cli::parse().command {
         Command::InspectOnnx { model } => {
@@ -94,21 +116,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             package,
             text,
             show,
-        } => run_text(package, text, show)?,
+            device,
+        } => run_text(package, text, show, device)?,
         Command::Compare {
             package,
             left,
             right,
-        } => compare_text(package, left, right)?,
+            device,
+        } => compare_text(package, left, right, device)?,
         Command::Rank {
             package,
             query,
             candidates,
-        } => rank_text(package, &query, &candidates)?,
+            device,
+        } => rank_text(package, &query, &candidates, device)?,
         Command::Benchmark {
             package,
             iterations,
-        } => benchmark_text(package, iterations)?,
+            device,
+        } => benchmark_text(package, iterations, device)?,
         Command::Inspect { package } => {
             let package = ModelPackage::load(package)?;
             println!(
@@ -132,8 +158,9 @@ fn run_text(
     package_path: PathBuf,
     text: String,
     show: usize,
+    device: ExecutionDevice,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (runtime, model_id) = text_runtime(package_path)?;
+    let (runtime, model_id, _) = text_runtime(package_path, device)?;
     let result = runtime.execute(&model_id, RuntimeInput::Text(text))?;
     println!("model: {} {}", result.model_id, result.model_version);
     println!("backend: {}", result.backend);
@@ -158,11 +185,13 @@ fn compare_text(
     package_path: PathBuf,
     left: String,
     right: String,
+    device: ExecutionDevice,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (runtime, model_id) = text_runtime(package_path)?;
+    let (runtime, model_id, backend) = text_runtime(package_path, device)?;
     let left = execute_embedding(&runtime, &model_id, left)?;
     let right = execute_embedding(&runtime, &model_id, right)?;
     println!("model: {model_id}");
+    println!("backend: {backend}");
     println!("embedding dimensions: {}", left.len());
     println!(
         "cosine similarity: {:.6}",
@@ -175,11 +204,13 @@ fn rank_text(
     package_path: PathBuf,
     query: &str,
     candidates: &[String],
+    device: ExecutionDevice,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (runtime, model_id) = text_runtime(package_path)?;
+    let (runtime, model_id, backend) = text_runtime(package_path, device)?;
     let mut embedder = RuntimeEmbedder { runtime, model_id };
     let ranked = rank_candidates(&mut embedder, query, candidates)?;
     println!("model: {}", embedder.model_id);
+    println!("backend: {backend}");
     println!();
     for (index, candidate) in ranked.iter().enumerate() {
         println!("{}. {:.2}  {}", index + 1, candidate.score, candidate.text);
@@ -193,13 +224,14 @@ const BENCHMARK_CANDIDATE: &str = "The cheese has an unpleasant odor.";
 fn benchmark_text(
     package_path: PathBuf,
     iterations: usize,
+    device: ExecutionDevice,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if iterations == 0 {
         return Err("`--iterations` must be at least 1".into());
     }
 
     let load_started = Instant::now();
-    let (runtime, model_id) = text_runtime(package_path)?;
+    let (runtime, model_id, backend) = text_runtime(package_path, device)?;
     let load_time = load_started.elapsed();
 
     let query_embedding = execute_embedding(&runtime, &model_id, BENCHMARK_QUERY)?;
@@ -225,6 +257,7 @@ fn benchmark_text(
     })?;
 
     println!("model: {}", embedder.model_id);
+    println!("backend: {backend}");
     println!("iterations: {iterations}");
     println!();
     println!("Model load: {}", format_duration(load_time));
@@ -308,7 +341,10 @@ fn execute_embedding(
 
 fn text_runtime(
     package_path: PathBuf,
-) -> Result<(SemanticRuntime, String), Box<dyn std::error::Error>> {
+    device: ExecutionDevice,
+) -> Result<(SemanticRuntime, String, String), Box<dyn std::error::Error>> {
+    let executor = executor_for(device)?;
+    let backend = executor.backend_name().to_owned();
     let package = ModelPackage::load(package_path)?;
     let registration = package.registration().clone();
     let model_id = registration.descriptor.id.clone();
@@ -340,12 +376,31 @@ fn text_runtime(
         }
         unsupported => return Err(format!("unsupported CLI decoder `{unsupported}`").into()),
     };
-    let runtime = SemanticRuntime::builder(Arc::new(OrtExecutor::new()))
+    let runtime = SemanticRuntime::builder(executor)
         .register_adapter("hf-tokenizer", Arc::new(tokenizer))?
         .register_decoder(decoder_name, decoder)?
         .register_model(registration)?
         .build()?;
-    Ok((runtime, model_id))
+    Ok((runtime, model_id, backend))
+}
+
+#[allow(clippy::unnecessary_wraps)] // The non-CUDA build rejects CUDA before model loading.
+fn executor_for(
+    device: ExecutionDevice,
+) -> Result<Arc<dyn ModelExecutor>, Box<dyn std::error::Error>> {
+    match device {
+        ExecutionDevice::Cpu => Ok(Arc::new(OrtExecutor::new())),
+        ExecutionDevice::Cuda => {
+            #[cfg(feature = "cuda")]
+            {
+                Ok(Arc::new(semantix_ort::CudaOrtExecutor::new(0)))
+            }
+            #[cfg(not(feature = "cuda"))]
+            {
+                Err("CUDA support is not compiled in; rebuild with `--features cuda` and run with `--device cuda`".into())
+            }
+        }
+    }
 }
 
 fn input_tensor_types(

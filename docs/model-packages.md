@@ -118,3 +118,15 @@ setup. Embedding and ranking include tokenization, ONNX execution, pooling,
 and normalization; `compare` is the vector-only cosine calculation. Pass
 `--iterations 3` (or another positive count) to average each warm operation
 across repeated runs when recording a baseline.
+
+CUDA is opt-in. Build the CLI with its CUDA feature, then request the CUDA
+execution provider explicitly (device zero):
+
+```powershell
+cargo run --release -p semantix-cli --features cuda -- benchmark .\models\all-minilm-l6-v2 --device cuda --iterations 3
+```
+
+The same `--device cuda` option is available for `run`, `compare`, and `rank`.
+CUDA execution requires a CUDA-capable NVIDIA GPU and ONNX Runtime libraries
+compatible with its CUDA and driver versions. Without the CLI feature, a CUDA
+request fails before model loading with the command needed to rebuild it.
