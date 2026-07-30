@@ -1,0 +1,34 @@
+[workspace]
+members = [
+    "crates/semantix",
+    "crates/semantix-core",
+    "crates/semantix-adapters",
+    "crates/semantix-decoders",
+    "crates/semantix-package",
+    "crates/semantix-eval",
+    "crates/semantix-ort",
+    "crates/semantix-cli",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/semantix-rs/semantix"
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+toml = "0.8"
+clap = { version = "4.5", features = ["derive"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }

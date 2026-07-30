@@ -1,0 +1,28 @@
+# Semantix
+
+Semantix is a standalone, offline semantic-inference runtime for portable models.
+It converts application inputs into named tensors, executes a model through a
+pluggable backend, and decodes the output into stable typed values.
+
+The workspace deliberately contains no application domain, LLM, networking,
+authorization, planning, or state-mutation concerns.
+
+## Status
+
+This is the initial `0.1.0` implementation. The core runtime, common adapters,
+decoders, package manifests, evaluation helpers, CLI, and an optional ONNX
+Runtime backend are maintained as separate crates so application-facing types
+never expose backend-specific APIs.
+
+## Crates
+
+- `semantix-core`: backend-neutral runtime contracts and tensor types.
+- `semantix-adapters`: standard input-to-tensor adapters.
+- `semantix-decoders`: reusable tensor-output decoders.
+- `semantix-package`: declarative package manifest loading and validation.
+- `semantix-ort`: optional ONNX Runtime (`ort`) executor.
+- `semantix-eval`: deterministic conformance helpers.
+- `semantix-cli`: package inspection and local execution tooling.
+- `semantix`: convenience facade with opt-in backend features.
+
+See [the v0 project brief](docs/v0-project.md) for scope and architecture.

@@ -1,0 +1,14 @@
+[package]
+name = "semantix-adapters"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Reusable input adapters for Semantix"
+
+[dependencies]
+semantix-core = { path = "../semantix-core", version = "0.1.0" }
+
+[lints]
+workspace = true

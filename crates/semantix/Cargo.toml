@@ -1,0 +1,25 @@
+[package]
+name = "semantix"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Facade crate for the Semantix semantic inference runtime"
+
+[features]
+default = ["adapters", "decoders", "package"]
+adapters = ["dep:semantix-adapters"]
+decoders = ["dep:semantix-decoders"]
+package = ["dep:semantix-package"]
+ort = ["dep:semantix-ort"]
+
+[dependencies]
+semantix-core = { path = "../semantix-core", version = "0.1.0" }
+semantix-adapters = { path = "../semantix-adapters", version = "0.1.0", optional = true }
+semantix-decoders = { path = "../semantix-decoders", version = "0.1.0", optional = true }
+semantix-package = { path = "../semantix-package", version = "0.1.0", optional = true }
+semantix-ort = { path = "../semantix-ort", version = "0.1.0", optional = true }
+
+[lints]
+workspace = true
