@@ -58,6 +58,8 @@ pub struct ModelOutput {
 pub enum RuntimeInput {
     /// UTF-8 text.
     Text(String),
+    /// Ordered UTF-8 texts for one batched model execution.
+    TextBatch(Vec<String>),
     /// A numeric vector.
     Numbers(Vec<f32>),
     /// Structured JSON data.

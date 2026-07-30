@@ -1,4 +1,8 @@
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use crate::{
     DecodeContext, InputAdapter, LoadedModel, ModelDescriptor, ModelExecutor, OutputDecoder,
@@ -32,6 +36,26 @@ pub struct SemanticResult {
     pub model_version: String,
     /// Backend used to execute the model.
     pub backend: String,
+}
+
+/// Per-stage wall-clock timings for one runtime execution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExecutionTimings {
+    /// Time spent adapting application input to tensors.
+    pub input_adaptation: Duration,
+    /// Time spent executing the loaded model.
+    pub model_execution: Duration,
+    /// Time spent decoding model outputs.
+    pub output_decoding: Duration,
+}
+
+/// A semantic result together with execution-stage timings.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProfiledSemanticResult {
+    /// The decoded semantic result.
+    pub result: SemanticResult,
+    /// Per-stage execution timings.
+    pub timings: ExecutionTimings,
 }
 
 /// A built semantic-inference runtime.
@@ -69,6 +93,20 @@ impl SemanticRuntime {
     /// Returns an error when the model is absent or any pipeline stage fails.
     #[allow(clippy::needless_pass_by_value)] // Owns the public pipeline input from the brief.
     pub fn execute(&self, model_id: &str, input: RuntimeInput) -> Result<SemanticResult> {
+        Ok(self.execute_profiled(model_id, input)?.result)
+    }
+
+    /// Adapts, executes, and decodes one input while recording stage timings.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the model is absent or any pipeline stage fails.
+    #[allow(clippy::needless_pass_by_value)] // Owns the public pipeline input from the brief.
+    pub fn execute_profiled(
+        &self,
+        model_id: &str,
+        input: RuntimeInput,
+    ) -> Result<ProfiledSemanticResult> {
         let model = self
             .models
             .get(model_id)
@@ -85,19 +123,32 @@ impl SemanticRuntime {
             .ok_or_else(|| {
                 SemanticError::NotFound(format!("decoder `{}`", model.registration.decoder))
             })?;
+        let started = Instant::now();
         let inputs = adapter.adapt(&input, &model.registration.descriptor)?;
+        let input_adaptation = started.elapsed();
+        let started = Instant::now();
         let outputs = model.loaded.execute(&inputs)?;
+        let model_execution = started.elapsed();
         let context = DecodeContext {
             model: &model.registration.descriptor,
             metadata: &model.registration.descriptor.metadata,
             inputs: &inputs,
         };
+        let started = Instant::now();
         let value = decoder.decode(&outputs, &context)?;
-        Ok(SemanticResult {
-            value,
-            model_id: model.registration.descriptor.id.clone(),
-            model_version: model.registration.descriptor.version.clone(),
-            backend: self.backend.clone(),
+        let output_decoding = started.elapsed();
+        Ok(ProfiledSemanticResult {
+            result: SemanticResult {
+                value,
+                model_id: model.registration.descriptor.id.clone(),
+                model_version: model.registration.descriptor.version.clone(),
+                backend: self.backend.clone(),
+            },
+            timings: ExecutionTimings {
+                input_adaptation,
+                model_execution,
+                output_decoding,
+            },
         })
     }
 }

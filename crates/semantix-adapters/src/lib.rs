@@ -215,9 +215,10 @@ impl HfTokenizerAdapter {
     ///
     /// Returns an error when the tokenizer file cannot be parsed.
     pub fn from_file(path: impl AsRef<std::path::Path>) -> Result<Self> {
-        let tokenizer = tokenizers::Tokenizer::from_file(path).map_err(|error| {
+        let mut tokenizer = tokenizers::Tokenizer::from_file(path).map_err(|error| {
             SemanticError::InvalidInput(format!("unable to load tokenizer: {error}"))
         })?;
+        tokenizer.with_padding(Some(tokenizers::PaddingParams::default()));
         Ok(Self::from_tokenizer(tokenizer))
     }
 
@@ -297,39 +298,81 @@ impl HfTokenizerAdapter {
 #[cfg(feature = "hf-tokenizers")]
 impl InputAdapter for HfTokenizerAdapter {
     fn adapt(&self, input: &RuntimeInput, _: &ModelDescriptor) -> Result<TensorMap> {
-        let RuntimeInput::Text(text) = input else {
+        match input {
+            RuntimeInput::Text(text) => self.adapt_texts(std::slice::from_ref(text)),
+            RuntimeInput::TextBatch(texts) => self.adapt_texts(texts),
+            _ => Err(SemanticError::InvalidInput(
+                "Hugging Face tokenizer adapter expects RuntimeInput::Text or RuntimeInput::TextBatch"
+                    .into(),
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "hf-tokenizers")]
+impl HfTokenizerAdapter {
+    fn adapt_texts(&self, texts: &[String]) -> Result<TensorMap> {
+        if texts.is_empty() {
             return Err(SemanticError::InvalidInput(
-                "Hugging Face tokenizer adapter expects RuntimeInput::Text".into(),
+                "text batch cannot be empty".into(),
             ));
-        };
-        let encoding = self
+        }
+        let encodings = self
             .tokenizer
-            .encode(text.as_str(), true)
+            .encode_batch(texts.to_vec(), true)
             .map_err(|error| {
-                SemanticError::InvalidInput(format!("unable to tokenize input: {error}"))
+                SemanticError::InvalidInput(format!("unable to tokenize input batch: {error}"))
             })?;
-        let len = encoding.len();
+        let sequence_length = encodings
+            .first()
+            .map(tokenizers::Encoding::len)
+            .expect("nonempty text batch produces an encoding");
+        if sequence_length == 0
+            || encodings
+                .iter()
+                .any(|encoding| encoding.len() != sequence_length)
+        {
+            return Err(SemanticError::InvalidInput(
+                "tokenizer batch must produce equally sized non-empty encodings".into(),
+            ));
+        }
+        let shape = vec![encodings.len(), sequence_length];
         let mut result = TensorMap::new();
         result.insert(
             self.input_ids_name.clone(),
             Tensor::new(
-                vec![1, len],
-                Self::token_data(self.input_ids_type, encoding.get_ids()),
+                shape.clone(),
+                Self::token_data(
+                    self.input_ids_type,
+                    encodings
+                        .iter()
+                        .flat_map(|encoding| encoding.get_ids().iter().copied()),
+                ),
             )?,
         );
         result.insert(
             self.attention_mask_name.clone(),
             Tensor::new(
-                vec![1, len],
-                Self::token_data(self.attention_mask_type, encoding.get_attention_mask()),
+                shape.clone(),
+                Self::token_data(
+                    self.attention_mask_type,
+                    encodings
+                        .iter()
+                        .flat_map(|encoding| encoding.get_attention_mask().iter().copied()),
+                ),
             )?,
         );
         if let Some(name) = &self.token_type_ids_name {
             result.insert(
                 name.clone(),
                 Tensor::new(
-                    vec![1, len],
-                    Self::token_data(self.input_ids_type, encoding.get_type_ids()),
+                    shape,
+                    Self::token_data(
+                        self.input_ids_type,
+                        encodings
+                            .iter()
+                            .flat_map(|encoding| encoding.get_type_ids().iter().copied()),
+                    ),
                 )?,
             );
         }
@@ -339,15 +382,16 @@ impl InputAdapter for HfTokenizerAdapter {
 
 #[cfg(feature = "hf-tokenizers")]
 impl HfTokenizerAdapter {
-    fn token_data(tensor_type: TokenTensorType, values: &[u32]) -> TensorData {
+    fn token_data(
+        tensor_type: TokenTensorType,
+        values: impl IntoIterator<Item = u32>,
+    ) -> TensorData {
         match tensor_type {
-            TokenTensorType::I64 => {
-                TensorData::I64(values.iter().map(|value| i64::from(*value)).collect())
-            }
+            TokenTensorType::I64 => TensorData::I64(values.into_iter().map(i64::from).collect()),
             #[allow(clippy::cast_precision_loss)]
             // Vocabulary IDs are exactly representable for supported BERT vocabularies.
             TokenTensorType::F32 => {
-                TensorData::F32(values.iter().map(|value| *value as f32).collect())
+                TensorData::F32(values.into_iter().map(|value| value as f32).collect())
             }
         }
     }

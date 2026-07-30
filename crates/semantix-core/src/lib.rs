@@ -14,9 +14,12 @@ pub use decoder::{DecodeContext, OutputDecoder};
 pub use error::{Result, SemanticError};
 pub use executor::{LoadedModel, ModelExecutor};
 pub use model::{ModelDescriptor, ModelInput, ModelOutput, ModelSource, RuntimeInput};
-pub use runtime::{ModelRegistration, SemanticResult, SemanticRuntime, SemanticRuntimeBuilder};
+pub use runtime::{
+    ExecutionTimings, ModelRegistration, ProfiledSemanticResult, SemanticResult, SemanticRuntime,
+    SemanticRuntimeBuilder,
+};
 pub use semantic::{
-    ClassificationResult, EmbeddingResult, MultiLabelResult, RankingResult, RegressionResult,
-    SemanticValue, StructuredRecord, TokenLabelResult,
+    ClassificationResult, EmbeddingBatchResult, EmbeddingResult, MultiLabelResult, RankingResult,
+    RegressionResult, SemanticValue, StructuredRecord, TokenLabelResult,
 };
 pub use tensor::{Tensor, TensorData, TensorMap};

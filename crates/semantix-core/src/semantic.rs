@@ -16,6 +16,8 @@ pub enum SemanticValue {
     TokenLabels(TokenLabelResult),
     /// A dense vector representation.
     Embedding(EmbeddingResult),
+    /// Dense vector representations in input order.
+    Embeddings(EmbeddingBatchResult),
     /// Ordered scored items.
     Ranking(RankingResult),
     /// One or more numeric values.
@@ -53,6 +55,12 @@ pub struct TokenLabelResult {
 pub struct EmbeddingResult {
     /// Vector components in model output order.
     pub values: Vec<f32>,
+}
+/// Dense vector representations in input order.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EmbeddingBatchResult {
+    /// One vector for each input text.
+    pub values: Vec<Vec<f32>>,
 }
 /// Ordered ranking output.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

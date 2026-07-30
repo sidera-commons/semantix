@@ -1,9 +1,9 @@
 //! Reusable output decoders for Semantix.
 
 use semantix_core::{
-    ClassificationResult, DecodeContext, EmbeddingResult, MultiLabelResult, OutputDecoder,
-    RankingResult, RegressionResult, Result, SemanticError, SemanticValue, TensorData, TensorMap,
-    TokenLabelResult,
+    ClassificationResult, DecodeContext, EmbeddingBatchResult, EmbeddingResult, MultiLabelResult,
+    OutputDecoder, RankingResult, RegressionResult, Result, SemanticError, SemanticValue,
+    TensorData, TensorMap, TokenLabelResult,
 };
 
 fn scores<'a>(outputs: &'a TensorMap, name: &str) -> Result<&'a [f32]> {
@@ -244,49 +244,62 @@ impl OutputDecoder for MeanPoolingEmbeddingDecoder {
                 "mean pooling requires a [batch, sequence, hidden] output tensor".into(),
             ));
         };
-        if *batch != 1 || *sequence_length == 0 || *hidden_size == 0 {
+        if *batch == 0 || *sequence_length == 0 || *hidden_size == 0 {
             return Err(SemanticError::InvalidTensor(
-                "mean pooling requires one non-empty sequence".into(),
+                "mean pooling requires a non-empty batch, sequence, and hidden dimension".into(),
             ));
         }
         let mask = context
             .inputs
             .get(&self.attention_mask_name)
             .ok_or_else(|| SemanticError::MissingTensor(self.attention_mask_name.clone()))?;
-        if mask.len() != *sequence_length {
+        if mask.shape != vec![*batch, *sequence_length] {
             return Err(SemanticError::InvalidTensor(format!(
-                "attention mask has {} values but output sequence has {sequence_length}",
-                mask.len()
+                "attention mask shape {:?} does not match output batch and sequence [{batch}, {sequence_length}]",
+                mask.shape,
             )));
         }
         let hidden_values = hidden.f32_slice()?;
-        let mut pooled = vec![0.0; *hidden_size];
-        let mut count = 0.0_f32;
-        for (token_index, mask_value) in mask_values(mask).enumerate() {
-            if !mask_value {
-                continue;
+        let mask_values: Vec<_> = mask_values(mask).collect();
+        let mut embeddings = Vec::with_capacity(*batch);
+        for batch_index in 0..*batch {
+            let mut pooled = vec![0.0; *hidden_size];
+            let mut count = 0.0_f32;
+            for token_index in 0..*sequence_length {
+                if !mask_values[batch_index * sequence_length + token_index] {
+                    continue;
+                }
+                let offset = (batch_index * sequence_length + token_index) * hidden_size;
+                for (destination, source) in pooled
+                    .iter_mut()
+                    .zip(&hidden_values[offset..offset + hidden_size])
+                {
+                    *destination += source;
+                }
+                count += 1.0;
             }
-            let offset = token_index * hidden_size;
-            for (destination, source) in pooled
-                .iter_mut()
-                .zip(&hidden_values[offset..offset + hidden_size])
-            {
-                *destination += source;
+            if count == 0.0 {
+                return Err(SemanticError::InvalidInput(format!(
+                    "attention mask contains no active tokens for batch item {batch_index}"
+                )));
             }
-            count += 1.0;
+            for value in &mut pooled {
+                *value /= count;
+            }
+            if self.normalize {
+                l2_normalize(&mut pooled);
+            }
+            embeddings.push(pooled);
         }
-        if count == 0.0 {
-            return Err(SemanticError::InvalidInput(
-                "attention mask contains no active tokens".into(),
-            ));
+        if embeddings.len() == 1 {
+            Ok(SemanticValue::Embedding(EmbeddingResult {
+                values: embeddings.pop().expect("one embedding"),
+            }))
+        } else {
+            Ok(SemanticValue::Embeddings(EmbeddingBatchResult {
+                values: embeddings,
+            }))
         }
-        for value in &mut pooled {
-            *value /= count;
-        }
-        if self.normalize {
-            l2_normalize(&mut pooled);
-        }
-        Ok(SemanticValue::Embedding(EmbeddingResult { values: pooled }))
     }
 }
 
@@ -355,6 +368,19 @@ pub trait Embedder {
     ///
     /// Returns an error when the embedding cannot be produced.
     fn embed(&mut self, text: &str) -> Result<Vec<f32>>;
+
+    /// Embeds multiple texts, preserving their input order.
+    ///
+    /// The default implementation preserves compatibility with embedders that
+    /// only support one text at a time. Implementations should override this
+    /// to perform one or more batched model executions when available.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when any input cannot be embedded.
+    fn embed_batch(&mut self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        texts.iter().map(|text| self.embed(text)).collect()
+    }
 }
 
 /// One candidate ranked against a query.
@@ -386,9 +412,17 @@ pub fn rank_candidates<E: Embedder>(
     }
 
     let query_embedding = embedder.embed(query)?;
+    let candidate_embeddings = embedder.embed_batch(candidates)?;
+    if candidate_embeddings.len() != candidates.len() {
+        return Err(SemanticError::InvalidInput(format!(
+            "embed_batch returned {} embeddings for {} candidates",
+            candidate_embeddings.len(),
+            candidates.len()
+        )));
+    }
     let mut ranked = Vec::with_capacity(candidates.len());
-    for text in candidates {
-        let score = cosine_similarity(&query_embedding, &embedder.embed(text)?)?;
+    for (text, embedding) in candidates.iter().zip(candidate_embeddings) {
+        let score = cosine_similarity(&query_embedding, &embedding)?;
         if !score.is_finite() {
             return Err(SemanticError::InvalidInput(
                 "rank produced a non-finite cosine similarity".into(),
@@ -497,6 +531,28 @@ mod tests {
         calls: Vec<String>,
     }
 
+    struct BatchedEmbedder {
+        query: &'static str,
+        query_embedding: Vec<f32>,
+        candidate_embeddings: Vec<Vec<f32>>,
+        single_calls: usize,
+        batch_calls: usize,
+    }
+
+    impl Embedder for BatchedEmbedder {
+        fn embed(&mut self, text: &str) -> Result<Vec<f32>> {
+            assert_eq!(text, self.query);
+            self.single_calls += 1;
+            Ok(self.query_embedding.clone())
+        }
+
+        fn embed_batch(&mut self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+            assert_eq!(texts.len(), self.candidate_embeddings.len());
+            self.batch_calls += 1;
+            Ok(self.candidate_embeddings.clone())
+        }
+    }
+
     impl Embedder for FixedEmbedder {
         fn embed(&mut self, text: &str) -> Result<Vec<f32>> {
             self.calls.push(text.into());
@@ -586,6 +642,56 @@ mod tests {
     }
 
     #[test]
+    fn mean_pooling_preserves_batch_order() {
+        let outputs = [(
+            "hidden".into(),
+            Tensor::new(
+                vec![2, 3, 2],
+                TensorData::F32(vec![
+                    3.0, 4.0, 0.0, 0.0, 9.0, 9.0, 0.0, 2.0, 0.0, 0.0, 2.0, 0.0,
+                ]),
+            )
+            .unwrap(),
+        )]
+        .into();
+        let inputs = [(
+            "mask".into(),
+            Tensor::new(vec![2, 3], TensorData::I64(vec![1, 1, 0, 1, 0, 1])).unwrap(),
+        )]
+        .into();
+        let model = ModelDescriptor {
+            id: "m".into(),
+            version: "1".into(),
+            source: ModelSource {
+                path: PathBuf::new(),
+                format: "test".into(),
+            },
+            inputs: vec![],
+            outputs: vec![],
+            metadata: BTreeMap::new(),
+        };
+        let metadata = BTreeMap::new();
+        let context = DecodeContext {
+            model: &model,
+            metadata: &metadata,
+            inputs: &inputs,
+        };
+
+        let value = MeanPoolingEmbeddingDecoder::new("hidden", "mask")
+            .decode(&outputs, &context)
+            .unwrap();
+        let SemanticValue::Embeddings(EmbeddingBatchResult { values }) = value else {
+            panic!("expected embedding batch");
+        };
+        assert_eq!(values.len(), 2);
+        assert!((values[0][0] - 0.6).abs() < 1e-6);
+        assert!((values[0][1] - 0.8).abs() < 1e-6);
+        let expected = 2.0_f32.sqrt().recip();
+        assert!((values[1][0] - expected).abs() < 1e-6);
+        assert!((values[1][1] - expected).abs() < 1e-6);
+    }
+
+    #[test]
     fn fixed_retrieval_set_ranks_paraphrase_first_and_keeps_ties_stable() {
         let query = "Cheese smells bad.";
         let candidates = vec![
@@ -646,5 +752,23 @@ mod tests {
             rank_candidates(&mut non_finite_embedder, "query", &["candidate".into()]),
             Err(SemanticError::InvalidInput(message)) if message == "rank produced a non-finite cosine similarity"
         ));
+    }
+
+    #[test]
+    fn rank_embeds_the_query_once_and_candidates_as_one_batch() {
+        let candidates = vec!["first".into(), "second".into()];
+        let mut embedder = BatchedEmbedder {
+            query: "query",
+            query_embedding: vec![1.0, 0.0],
+            candidate_embeddings: vec![vec![0.0, 1.0], vec![1.0, 0.0]],
+            single_calls: 0,
+            batch_calls: 0,
+        };
+
+        let ranked = rank_candidates(&mut embedder, "query", &candidates).unwrap();
+
+        assert_eq!(embedder.single_calls, 1);
+        assert_eq!(embedder.batch_calls, 1);
+        assert_eq!(ranked[0].text, "second");
     }
 }
