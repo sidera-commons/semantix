@@ -6,7 +6,7 @@ use crate::{
 };
 
 /// A model configured with a registered adapter and decoder.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModelRegistration {
     /// The portable descriptor to load.
     pub descriptor: ModelDescriptor,
