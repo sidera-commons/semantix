@@ -102,3 +102,19 @@ does not produce classification labels.
 `rank` embeds its query once, embeds each candidate, and prints candidates in
 descending cosine-similarity order. Equal scores retain the candidate order
 given on the command line.
+
+## Local baseline benchmark
+
+For a repeatable local baseline, use an embedding model package with the
+fixed MiniLM-style benchmark corpus:
+
+```powershell
+cargo run --release -p semantix-cli -- benchmark .\models\all-minilm-l6-v2
+```
+
+The command reports one model-load time and mean warm-operation times. Model
+load includes package, tokenizer, graph inspection, and ONNX Runtime session
+setup. Embedding and ranking include tokenization, ONNX execution, pooling,
+and normalization; `compare` is the vector-only cosine calculation. Pass
+`--iterations 3` (or another positive count) to average each warm operation
+across repeated runs when recording a baseline.

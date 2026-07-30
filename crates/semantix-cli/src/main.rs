@@ -1,6 +1,10 @@
 //! Command-line entry point for Semantix.
 
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use clap::{Parser, Subcommand};
 use semantix_adapters::{HfTokenizerAdapter, TokenTensorType};
@@ -55,6 +59,14 @@ enum Command {
         /// One or more texts to rank against the query.
         candidates: Vec<String>,
     },
+    /// Measure local embedding, comparison, and retrieval performance.
+    Benchmark {
+        /// Directory containing an embedding `model.toml` and `tokenizer.json`.
+        package: PathBuf,
+        /// Number of times to run each warm operation before averaging.
+        #[arg(long, default_value_t = 1)]
+        iterations: usize,
+    },
     /// Validate a package and print its portable model descriptor.
     Inspect {
         /// Directory containing `model.toml`.
@@ -93,6 +105,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             query,
             candidates,
         } => rank_text(package, &query, &candidates)?,
+        Command::Benchmark {
+            package,
+            iterations,
+        } => benchmark_text(package, iterations)?,
         Command::Inspect { package } => {
             let package = ModelPackage::load(package)?;
             println!(
@@ -169,6 +185,93 @@ fn rank_text(
         println!("{}. {:.2}  {}", index + 1, candidate.score, candidate.text);
     }
     Ok(())
+}
+
+const BENCHMARK_QUERY: &str = "Cheese smells bad.";
+const BENCHMARK_CANDIDATE: &str = "The cheese has an unpleasant odor.";
+
+fn benchmark_text(
+    package_path: PathBuf,
+    iterations: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if iterations == 0 {
+        return Err("`--iterations` must be at least 1".into());
+    }
+
+    let load_started = Instant::now();
+    let (runtime, model_id) = text_runtime(package_path)?;
+    let load_time = load_started.elapsed();
+
+    let query_embedding = execute_embedding(&runtime, &model_id, BENCHMARK_QUERY)?;
+    let candidate_embedding = execute_embedding(&runtime, &model_id, BENCHMARK_CANDIDATE)?;
+    let embedding_time = mean_duration(iterations, || {
+        execute_embedding(&runtime, &model_id, BENCHMARK_QUERY)
+    })?;
+    let compare_time = mean_duration(iterations, || {
+        cosine_similarity(&query_embedding, &candidate_embedding)
+            .map_err(|error| Box::new(error) as Box<dyn std::error::Error>)
+    })?;
+
+    let candidates_100 = benchmark_candidates(100);
+    let candidates_1_000 = benchmark_candidates(1_000);
+    let mut embedder = RuntimeEmbedder { runtime, model_id };
+    let rank_100_time = mean_duration(iterations, || {
+        rank_candidates(&mut embedder, BENCHMARK_QUERY, &candidates_100)
+            .map_err(|error| Box::new(error) as Box<dyn std::error::Error>)
+    })?;
+    let rank_1_000_time = mean_duration(iterations, || {
+        rank_candidates(&mut embedder, BENCHMARK_QUERY, &candidates_1_000)
+            .map_err(|error| Box::new(error) as Box<dyn std::error::Error>)
+    })?;
+
+    println!("model: {}", embedder.model_id);
+    println!("iterations: {iterations}");
+    println!();
+    println!("Model load: {}", format_duration(load_time));
+    println!("Embedding: {}", format_duration(embedding_time));
+    println!("Compare: {}", format_duration(compare_time));
+    println!("Rank 100 candidates: {}", format_duration(rank_100_time));
+    println!(
+        "Rank 1,000 candidates: {}",
+        format_duration(rank_1_000_time)
+    );
+    println!();
+    println!("Model load includes package, tokenizer, graph inspection, and ORT session setup.");
+    println!(
+        "Embedding and ranking include tokenization, ONNX execution, pooling, and normalization."
+    );
+    println!(
+        "Compare measures cosine similarity only; warm operations are means of {iterations} run(s)."
+    );
+    Ok(())
+}
+
+fn benchmark_candidates(count: usize) -> Vec<String> {
+    (0..count)
+        .map(|index| format!("Candidate {index}: the cheese has an unpleasant odor."))
+        .collect()
+}
+
+fn mean_duration<T>(
+    iterations: usize,
+    mut operation: impl FnMut() -> Result<T, Box<dyn std::error::Error>>,
+) -> Result<Duration, Box<dyn std::error::Error>> {
+    let divisor =
+        u32::try_from(iterations).map_err(|_| "`--iterations` cannot exceed 4,294,967,295")?;
+    let started = Instant::now();
+    for _ in 0..iterations {
+        operation()?;
+    }
+    Ok(started.elapsed() / divisor)
+}
+
+fn format_duration(duration: Duration) -> String {
+    let milliseconds = duration.as_secs_f64() * 1_000.0;
+    if milliseconds < 0.01 {
+        format!("{:.2} µs", duration.as_secs_f64() * 1_000_000.0)
+    } else {
+        format!("{milliseconds:.2} ms")
+    }
 }
 
 struct RuntimeEmbedder {
