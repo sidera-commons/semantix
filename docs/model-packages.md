@@ -43,3 +43,45 @@ executing the model:
 cargo run -p semantix-cli -- validate .\topic-classifier
 cargo run -p semantix-cli -- inspect .\topic-classifier
 ```
+
+## DistilBERT smoke test
+
+Use `inspect-onnx` before authoring a package; it reads the model's actual I/O
+names, shapes, and element types. For the ONNX Model Zoo DistilBERT Opset 18
+artifact, the contract is `input_ids` (`int64`, `[1, 128]`), `attention_mask`
+(`float32`, `[1, 128]`), and output `677` (`float32`, `[1, 128, 768]`).
+
+Place the matching local `tokenizer.json` beside the ONNX asset and use this
+package declaration:
+
+```toml
+adapter = "hf-tokenizer"
+decoder = "tensor"
+
+[model]
+id = "distilbert"
+version = "1.0.0"
+path = "distilbert_Opset18.onnx"
+format = "onnx"
+
+[[inputs]]
+name = "input_ids"
+shape = [1, 128]
+
+[[inputs]]
+name = "attention_mask"
+shape = [1, 128]
+
+[[outputs]]
+name = "677"
+shape = [1, 128, 768]
+```
+
+```powershell
+cargo run -p semantix-cli -- inspect-onnx .\distilbert\distilbert_Opset18.onnx
+cargo run -p semantix-cli -- run .\distilbert "Semantix turns models into useful software."
+```
+
+`run` applies the model's fixed-length padding/truncation, determines the
+declared ONNX types, and prints a concise raw-tensor summary. This base model
+returns token embeddings; it does not produce classification labels.

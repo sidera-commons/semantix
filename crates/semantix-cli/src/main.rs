@@ -1,8 +1,13 @@
 //! Command-line entry point for Semantix.
 
+use std::{path::PathBuf, sync::Arc};
+
 use clap::{Parser, Subcommand};
+use semantix_adapters::{HfTokenizerAdapter, TokenTensorType};
+use semantix_core::{RuntimeInput, SemanticRuntime, SemanticValue, Tensor, TensorData};
+use semantix_decoders::TensorDecoder;
+use semantix_ort::{OrtExecutor, OrtTensorInfo, inspect_model};
 use semantix_package::ModelPackage;
-use std::path::PathBuf;
 
 /// Inspects and validates local Semantix model packages.
 #[derive(Debug, Parser)]
@@ -13,6 +18,21 @@ struct Cli {
 }
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Read an ONNX graph's declared tensor inputs and outputs.
+    InspectOnnx {
+        /// Path to an ONNX model file.
+        model: PathBuf,
+    },
+    /// Execute text through a fixed-length DistilBERT-style model package.
+    Run {
+        /// Directory containing `model.toml` and `tokenizer.json`.
+        package: PathBuf,
+        /// Text to tokenize and execute.
+        text: String,
+        /// Number of tensor values to display.
+        #[arg(long, default_value_t = 12)]
+        show: usize,
+    },
     /// Validate a package and print its portable model descriptor.
     Inspect {
         /// Directory containing `model.toml`.
@@ -26,6 +46,21 @@ enum Command {
 }
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     match Cli::parse().command {
+        Command::InspectOnnx { model } => {
+            let contract = inspect_model(model)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "inputs": contract.inputs,
+                    "outputs": contract.outputs,
+                }))?
+            );
+        }
+        Command::Run {
+            package,
+            text,
+            show,
+        } => run_text(package, text, show)?,
         Command::Inspect { package } => {
             let package = ModelPackage::load(package)?;
             println!(
@@ -43,4 +78,114 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+fn run_text(
+    package_path: PathBuf,
+    text: String,
+    show: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let package = ModelPackage::load(package_path)?;
+    let registration = package.registration().clone();
+    let model_id = registration.descriptor.id.clone();
+    let output = registration
+        .descriptor
+        .outputs
+        .first()
+        .ok_or("model package must declare at least one output")?
+        .name
+        .clone();
+    let sequence_length = required_sequence_length(&registration)?;
+    let input_contract = inspect_model(&registration.descriptor.source.path)?;
+    let (input_ids_type, attention_mask_type) = input_tensor_types(&input_contract.inputs)?;
+    let tokenizer = HfTokenizerAdapter::from_file_with_fixed_length(
+        package.root().join("tokenizer.json"),
+        sequence_length,
+    )
+    .map(|adapter| {
+        adapter
+            .with_tensor_names("input_ids", "attention_mask", None)
+            .with_tensor_types(input_ids_type, attention_mask_type)
+    })?;
+    let runtime = SemanticRuntime::builder(Arc::new(OrtExecutor::new()))
+        .register_adapter("hf-tokenizer", Arc::new(tokenizer))?
+        .register_decoder("tensor", Arc::new(TensorDecoder::new(output)))?
+        .register_model(registration)?
+        .build()?;
+    let result = runtime.execute(&model_id, RuntimeInput::Text(text))?;
+    let SemanticValue::Tensor(tensor) = result.value else {
+        return Err("the `tensor` decoder unexpectedly returned another value".into());
+    };
+    println!("model: {} {}", result.model_id, result.model_version);
+    println!("backend: {}", result.backend);
+    print_tensor_summary(&tensor, show);
+    Ok(())
+}
+
+fn input_tensor_types(
+    inputs: &[OrtTensorInfo],
+) -> Result<(TokenTensorType, TokenTensorType), Box<dyn std::error::Error>> {
+    let ids = inputs
+        .iter()
+        .find(|input| input.name == "input_ids")
+        .ok_or("ONNX graph has no `input_ids` input")?;
+    let mask = inputs
+        .iter()
+        .find(|input| input.name == "attention_mask")
+        .ok_or("ONNX graph has no `attention_mask` input")?;
+    Ok((ort_token_type(ids)?, ort_token_type(mask)?))
+}
+
+fn ort_token_type(input: &OrtTensorInfo) -> Result<TokenTensorType, Box<dyn std::error::Error>> {
+    match input.element_type.as_str() {
+        "Int64" => Ok(TokenTensorType::I64),
+        "Float32" => Ok(TokenTensorType::F32),
+        unexpected => Err(format!(
+            "unsupported tensor type `{unexpected}` for `{}`",
+            input.name
+        )
+        .into()),
+    }
+}
+
+fn required_sequence_length(
+    registration: &semantix_core::ModelRegistration,
+) -> Result<usize, Box<dyn std::error::Error>> {
+    let input = registration
+        .descriptor
+        .inputs
+        .iter()
+        .find(|input| input.name == "input_ids")
+        .ok_or("model package must declare an `input_ids` input")?;
+    input
+        .shape
+        .get(1)
+        .and_then(|dimension| *dimension)
+        .ok_or_else(|| "the `input_ids` sequence length must be fixed in model.toml".into())
+}
+
+fn print_tensor_summary(tensor: &Tensor, show: usize) {
+    println!("output shape: {:?}", tensor.shape);
+    match &tensor.data {
+        TensorData::F32(values) => println!(
+            "f32 values [first {}]: {:?}",
+            show.min(values.len()),
+            &values[..show.min(values.len())]
+        ),
+        TensorData::I64(values) => println!(
+            "i64 values [first {}]: {:?}",
+            show.min(values.len()),
+            &values[..show.min(values.len())]
+        ),
+        TensorData::U8(values) => println!(
+            "u8 values [first {}]: {:?}",
+            show.min(values.len()),
+            &values[..show.min(values.len())]
+        ),
+        TensorData::Bool(values) => println!(
+            "bool values [first {}]: {:?}",
+            show.min(values.len()),
+            &values[..show.min(values.len())]
+        ),
+    }
 }

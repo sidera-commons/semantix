@@ -1,12 +1,57 @@
 //! ONNX Runtime executor for Semantix.
 
-use std::sync::Mutex;
+use std::{path::Path, sync::Mutex};
 
 use ort::value::{DynTensor, DynValue, Shape, Tensor as OrtTensor};
 use semantix_core::{
     LoadedModel, ModelDescriptor, ModelExecutor, Result, SemanticError, Tensor, TensorData,
     TensorMap,
 };
+use serde::Serialize;
+
+/// Backend-neutral input/output metadata discovered from an ONNX model.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OrtModelIo {
+    /// Model input names and declared shapes.
+    pub inputs: Vec<OrtTensorInfo>,
+    /// Model output names and declared shapes.
+    pub outputs: Vec<OrtTensorInfo>,
+}
+
+/// A tensor input or output declared by an ONNX graph.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct OrtTensorInfo {
+    /// ONNX graph I/O name.
+    pub name: String,
+    /// Declared dimensions; `None` is a dynamic dimension.
+    pub shape: Vec<Option<usize>>,
+    /// ONNX element type as reported by `ort`, such as `Float32` or `Int64`.
+    pub element_type: String,
+}
+
+/// Loads an ONNX graph and reports its declared input/output contract.
+///
+/// # Errors
+///
+/// Returns an error when ONNX Runtime cannot load the graph or an I/O is not a tensor.
+pub fn inspect_model(path: impl AsRef<Path>) -> Result<OrtModelIo> {
+    let session = ort::session::Session::builder()
+        .map_err(|error| ort_error(&error))?
+        .commit_from_file(path)
+        .map_err(|error| ort_error(&error))?;
+    Ok(OrtModelIo {
+        inputs: session
+            .inputs()
+            .iter()
+            .map(model_input)
+            .collect::<Result<_>>()?,
+        outputs: session
+            .outputs()
+            .iter()
+            .map(model_output)
+            .collect::<Result<_>>()?,
+    })
+}
 
 /// A CPU ONNX Runtime executor.
 #[derive(Clone, Debug, Default)]
@@ -161,6 +206,39 @@ fn checked_shape(shape: &Shape) -> Result<Vec<usize>> {
             })
         })
         .collect()
+}
+
+fn tensor_info(outlet: &ort::value::Outlet) -> Result<OrtTensorInfo> {
+    let ort::value::ValueType::Tensor { ty, shape, .. } = outlet.dtype() else {
+        return Err(SemanticError::Backend(format!(
+            "ONNX I/O `{}` is not a tensor",
+            outlet.name()
+        )));
+    };
+    let shape = shape
+        .iter()
+        .map(|dimension| {
+            if *dimension < 0 {
+                Ok(None)
+            } else {
+                usize::try_from(*dimension).map(Some).map_err(|_| {
+                    SemanticError::Backend("ONNX tensor dimension exceeds usize".into())
+                })
+            }
+        })
+        .collect::<Result<_>>()?;
+    Ok(OrtTensorInfo {
+        name: outlet.name().to_owned(),
+        shape,
+        element_type: format!("{ty:?}"),
+    })
+}
+
+fn model_input(outlet: &ort::value::Outlet) -> Result<OrtTensorInfo> {
+    tensor_info(outlet)
+}
+fn model_output(outlet: &ort::value::Outlet) -> Result<OrtTensorInfo> {
+    tensor_info(outlet)
 }
 
 fn ort_error(error: &ort::Error) -> SemanticError {

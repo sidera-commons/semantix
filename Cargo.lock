@@ -1027,6 +1027,10 @@ name = "semantix-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "semantix-adapters",
+ "semantix-core",
+ "semantix-decoders",
+ "semantix-ort",
  "semantix-package",
  "serde_json",
 ]
@@ -1060,6 +1064,7 @@ version = "0.1.0"
 dependencies = [
  "ort",
  "semantix-core",
+ "serde",
 ]
 
 [[package]]

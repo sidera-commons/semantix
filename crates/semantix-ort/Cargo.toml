@@ -10,6 +10,7 @@ description = "ONNX Runtime backend for Semantix"
 [dependencies]
 semantix-core = { path = "../semantix-core", version = "0.1.0" }
 ort = { version = "2.0.0-rc.13", default-features = false, features = ["std", "download-binaries", "copy-dylibs", "tls-native"] }
+serde.workspace = true
 
 [features]
 cuda = ["ort/cuda"]

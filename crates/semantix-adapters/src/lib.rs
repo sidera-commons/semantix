@@ -178,6 +178,19 @@ pub struct HfTokenizerAdapter {
     input_ids_name: String,
     attention_mask_name: String,
     token_type_ids_name: Option<String>,
+    input_ids_type: TokenTensorType,
+    attention_mask_type: TokenTensorType,
+}
+
+/// Numeric tensor element type used for Hugging Face token IDs and masks.
+#[cfg(feature = "hf-tokenizers")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TokenTensorType {
+    /// 64-bit integer token IDs, used by most Hugging Face exports.
+    #[default]
+    I64,
+    /// 32-bit floating point token values, used by this ONNX Model Zoo export.
+    F32,
 }
 
 #[cfg(feature = "hf-tokenizers")]
@@ -188,6 +201,8 @@ impl std::fmt::Debug for HfTokenizerAdapter {
             .field("input_ids_name", &self.input_ids_name)
             .field("attention_mask_name", &self.attention_mask_name)
             .field("token_type_ids_name", &self.token_type_ids_name)
+            .field("input_ids_type", &self.input_ids_type)
+            .field("attention_mask_type", &self.attention_mask_type)
             .finish_non_exhaustive()
     }
 }
@@ -203,12 +218,45 @@ impl HfTokenizerAdapter {
         let tokenizer = tokenizers::Tokenizer::from_file(path).map_err(|error| {
             SemanticError::InvalidInput(format!("unable to load tokenizer: {error}"))
         })?;
-        Ok(Self {
+        Ok(Self::from_tokenizer(tokenizer))
+    }
+
+    /// Loads a local tokenizer and configures fixed-length truncation and padding.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the tokenizer cannot be loaded or configured.
+    pub fn from_file_with_fixed_length(
+        path: impl AsRef<std::path::Path>,
+        sequence_length: usize,
+    ) -> Result<Self> {
+        let mut tokenizer = tokenizers::Tokenizer::from_file(path).map_err(|error| {
+            SemanticError::InvalidInput(format!("unable to load tokenizer: {error}"))
+        })?;
+        tokenizer.with_padding(Some(tokenizers::PaddingParams {
+            strategy: tokenizers::PaddingStrategy::Fixed(sequence_length),
+            ..tokenizers::PaddingParams::default()
+        }));
+        tokenizer
+            .with_truncation(Some(tokenizers::TruncationParams {
+                max_length: sequence_length,
+                ..tokenizers::TruncationParams::default()
+            }))
+            .map_err(|error| {
+                SemanticError::InvalidInput(format!("unable to configure tokenizer: {error}"))
+            })?;
+        Ok(Self::from_tokenizer(tokenizer))
+    }
+
+    fn from_tokenizer(tokenizer: tokenizers::Tokenizer) -> Self {
+        Self {
             tokenizer: std::sync::Arc::new(tokenizer),
             input_ids_name: "input_ids".into(),
             attention_mask_name: "attention_mask".into(),
             token_type_ids_name: Some("token_type_ids".into()),
-        })
+            input_ids_type: TokenTensorType::I64,
+            attention_mask_type: TokenTensorType::I64,
+        }
     }
 
     /// Changes the names expected by the model for generated token tensors.
@@ -222,6 +270,26 @@ impl HfTokenizerAdapter {
         self.input_ids_name = input_ids.into();
         self.attention_mask_name = attention_mask.into();
         self.token_type_ids_name = token_type_ids;
+        self
+    }
+
+    /// Sets the ONNX numeric type used for token IDs and masks.
+    #[must_use]
+    pub fn with_tensor_type(mut self, tensor_type: TokenTensorType) -> Self {
+        self.input_ids_type = tensor_type;
+        self.attention_mask_type = tensor_type;
+        self
+    }
+
+    /// Sets independent ONNX numeric types for token IDs and attention masks.
+    #[must_use]
+    pub fn with_tensor_types(
+        mut self,
+        input_ids_type: TokenTensorType,
+        attention_mask_type: TokenTensorType,
+    ) -> Self {
+        self.input_ids_type = input_ids_type;
+        self.attention_mask_type = attention_mask_type;
         self
     }
 }
@@ -246,20 +314,14 @@ impl InputAdapter for HfTokenizerAdapter {
             self.input_ids_name.clone(),
             Tensor::new(
                 vec![1, len],
-                TensorData::I64(encoding.get_ids().iter().map(|id| i64::from(*id)).collect()),
+                Self::token_data(self.input_ids_type, encoding.get_ids()),
             )?,
         );
         result.insert(
             self.attention_mask_name.clone(),
             Tensor::new(
                 vec![1, len],
-                TensorData::I64(
-                    encoding
-                        .get_attention_mask()
-                        .iter()
-                        .map(|mask| i64::from(*mask))
-                        .collect(),
-                ),
+                Self::token_data(self.attention_mask_type, encoding.get_attention_mask()),
             )?,
         );
         if let Some(name) = &self.token_type_ids_name {
@@ -267,17 +329,27 @@ impl InputAdapter for HfTokenizerAdapter {
                 name.clone(),
                 Tensor::new(
                     vec![1, len],
-                    TensorData::I64(
-                        encoding
-                            .get_type_ids()
-                            .iter()
-                            .map(|id| i64::from(*id))
-                            .collect(),
-                    ),
+                    Self::token_data(self.input_ids_type, encoding.get_type_ids()),
                 )?,
             );
         }
         Ok(result)
+    }
+}
+
+#[cfg(feature = "hf-tokenizers")]
+impl HfTokenizerAdapter {
+    fn token_data(tensor_type: TokenTensorType, values: &[u32]) -> TensorData {
+        match tensor_type {
+            TokenTensorType::I64 => {
+                TensorData::I64(values.iter().map(|value| i64::from(*value)).collect())
+            }
+            #[allow(clippy::cast_precision_loss)]
+            // Vocabulary IDs are exactly representable for supported BERT vocabularies.
+            TokenTensorType::F32 => {
+                TensorData::F32(values.iter().map(|value| *value as f32).collect())
+            }
+        }
     }
 }
 

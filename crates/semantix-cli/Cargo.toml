@@ -13,6 +13,10 @@ path = "src/main.rs"
 
 [dependencies]
 semantix-package = { path = "../semantix-package", version = "0.1.0" }
+semantix-ort = { path = "../semantix-ort", version = "0.1.0" }
+semantix-core = { path = "../semantix-core", version = "0.1.0" }
+semantix-adapters = { path = "../semantix-adapters", version = "0.1.0", features = ["hf-tokenizers"] }
+semantix-decoders = { path = "../semantix-decoders", version = "0.1.0" }
 clap.workspace = true
 serde_json.workspace = true
 
