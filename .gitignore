@@ -54,3 +54,6 @@ coverage/
 
 # Local state and machine-readable turn logs for the `rxn` Spike 2 REPL.
 /.rxn/
+
+# Local model artifacts
+/models/
