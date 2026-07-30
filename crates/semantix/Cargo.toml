@@ -13,6 +13,8 @@ adapters = ["dep:semantix-adapters"]
 decoders = ["dep:semantix-decoders"]
 package = ["dep:semantix-package"]
 ort = ["dep:semantix-ort"]
+cuda = ["ort", "semantix-ort/cuda"]
+hf-tokenizers = ["adapters", "semantix-adapters/hf-tokenizers"]
 
 [dependencies]
 semantix-core = { path = "../semantix-core", version = "0.1.0" }

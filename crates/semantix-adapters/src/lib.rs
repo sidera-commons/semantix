@@ -110,13 +110,10 @@ impl JsonFieldAdapter {
 
 impl InputAdapter for JsonFieldAdapter {
     fn adapt(&self, input: &RuntimeInput, _: &ModelDescriptor) -> Result<TensorMap> {
-        let object = match input {
-            RuntimeInput::Json(serde_json::Value::Object(object)) => object,
-            _ => {
-                return Err(SemanticError::InvalidInput(
-                    "JSON field adapter expects a JSON object".into(),
-                ));
-            }
+        let RuntimeInput::Json(serde_json::Value::Object(object)) = input else {
+            return Err(SemanticError::InvalidInput(
+                "JSON field adapter expects a JSON object".into(),
+            ));
         };
         let mut tensors = TensorMap::new();
         for (field, tensor_name) in &self.fields {
@@ -135,6 +132,7 @@ fn json_tensor(value: &serde_json::Value) -> Result<Tensor> {
     Tensor::new(shape, TensorData::F32(values))
 }
 
+#[allow(clippy::cast_possible_truncation)] // Semantix's portable float representation is f32.
 fn collect_json_numbers(value: &serde_json::Value, values: &mut Vec<f32>) -> Result<Vec<usize>> {
     match value {
         serde_json::Value::Number(number) => {
@@ -166,6 +164,120 @@ fn collect_json_numbers(value: &serde_json::Value, values: &mut Vec<f32>) -> Res
         _ => Err(SemanticError::InvalidInput(
             "JSON field values must be numbers or numeric arrays".into(),
         )),
+    }
+}
+
+/// Hugging Face `tokenizers` preprocessing for text transformer models.
+///
+/// This adapter is available with the `hf-tokenizers` feature and only loads a
+/// local `tokenizer.json`; it never downloads tokenizer assets.
+#[cfg(feature = "hf-tokenizers")]
+#[derive(Clone)]
+pub struct HfTokenizerAdapter {
+    tokenizer: std::sync::Arc<tokenizers::Tokenizer>,
+    input_ids_name: String,
+    attention_mask_name: String,
+    token_type_ids_name: Option<String>,
+}
+
+#[cfg(feature = "hf-tokenizers")]
+impl std::fmt::Debug for HfTokenizerAdapter {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("HfTokenizerAdapter")
+            .field("input_ids_name", &self.input_ids_name)
+            .field("attention_mask_name", &self.attention_mask_name)
+            .field("token_type_ids_name", &self.token_type_ids_name)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "hf-tokenizers")]
+impl HfTokenizerAdapter {
+    /// Loads a local Hugging Face `tokenizer.json` file.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the tokenizer file cannot be parsed.
+    pub fn from_file(path: impl AsRef<std::path::Path>) -> Result<Self> {
+        let tokenizer = tokenizers::Tokenizer::from_file(path).map_err(|error| {
+            SemanticError::InvalidInput(format!("unable to load tokenizer: {error}"))
+        })?;
+        Ok(Self {
+            tokenizer: std::sync::Arc::new(tokenizer),
+            input_ids_name: "input_ids".into(),
+            attention_mask_name: "attention_mask".into(),
+            token_type_ids_name: Some("token_type_ids".into()),
+        })
+    }
+
+    /// Changes the names expected by the model for generated token tensors.
+    #[must_use]
+    pub fn with_tensor_names(
+        mut self,
+        input_ids: impl Into<String>,
+        attention_mask: impl Into<String>,
+        token_type_ids: Option<String>,
+    ) -> Self {
+        self.input_ids_name = input_ids.into();
+        self.attention_mask_name = attention_mask.into();
+        self.token_type_ids_name = token_type_ids;
+        self
+    }
+}
+
+#[cfg(feature = "hf-tokenizers")]
+impl InputAdapter for HfTokenizerAdapter {
+    fn adapt(&self, input: &RuntimeInput, _: &ModelDescriptor) -> Result<TensorMap> {
+        let RuntimeInput::Text(text) = input else {
+            return Err(SemanticError::InvalidInput(
+                "Hugging Face tokenizer adapter expects RuntimeInput::Text".into(),
+            ));
+        };
+        let encoding = self
+            .tokenizer
+            .encode(text.as_str(), true)
+            .map_err(|error| {
+                SemanticError::InvalidInput(format!("unable to tokenize input: {error}"))
+            })?;
+        let len = encoding.len();
+        let mut result = TensorMap::new();
+        result.insert(
+            self.input_ids_name.clone(),
+            Tensor::new(
+                vec![1, len],
+                TensorData::I64(encoding.get_ids().iter().map(|id| i64::from(*id)).collect()),
+            )?,
+        );
+        result.insert(
+            self.attention_mask_name.clone(),
+            Tensor::new(
+                vec![1, len],
+                TensorData::I64(
+                    encoding
+                        .get_attention_mask()
+                        .iter()
+                        .map(|mask| i64::from(*mask))
+                        .collect(),
+                ),
+            )?,
+        );
+        if let Some(name) = &self.token_type_ids_name {
+            result.insert(
+                name.clone(),
+                Tensor::new(
+                    vec![1, len],
+                    TensorData::I64(
+                        encoding
+                            .get_type_ids()
+                            .iter()
+                            .map(|id| i64::from(*id))
+                            .collect(),
+                    ),
+                )?,
+            );
+        }
+        Ok(result)
     }
 }
 
