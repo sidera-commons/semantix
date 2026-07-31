@@ -2,6 +2,7 @@
 
 use std::{
     path::PathBuf,
+    process::ExitCode,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -15,6 +16,11 @@ use semantix_core::{
 use semantix_decoders::{
     Embedder, MeanPoolingEmbeddingDecoder, TensorDecoder, cosine_similarity, rank_candidates,
 };
+use semantix_module::{
+    CollectionId, LoadedSemanticModule, RegisteredEmbeddingRuntime, RuntimeRegistry,
+    SemanticModuleCompiler, SemanticRankRequest, artifact_hash, export_pairs, export_triplets,
+    load_source, read_compiled, validate_source, write_compiled,
+};
 use semantix_ort::{OrtExecutor, OrtTensorInfo, inspect_model};
 use semantix_package::ModelPackage;
 
@@ -27,6 +33,11 @@ struct Cli {
 }
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Manage generic, opaque semantic modules.
+    Module {
+        #[command(subcommand)]
+        command: ModuleCommand,
+    },
     /// Read an ONNX graph's declared tensor inputs and outputs.
     InspectOnnx {
         /// Path to an ONNX model file.
@@ -98,6 +109,53 @@ enum Command {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum ModuleCommand {
+    /// Validate a semantic.toml module source without loading a model.
+    Validate { path: PathBuf },
+    /// Compile a source module using an embedding model package.
+    Compile {
+        path: PathBuf,
+        #[arg(long)]
+        models: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long, default_value_t = 32)]
+        batch_size: usize,
+        #[arg(long, value_enum, default_value_t = ExecutionDevice::Cpu)]
+        device: ExecutionDevice,
+    },
+    /// Display compiled-module metadata.
+    Inspect { compiled_module: PathBuf },
+    /// Rank opaque items in a compiled module with a compatible embedding model package.
+    Rank {
+        compiled_module: PathBuf,
+        #[arg(long)]
+        models: PathBuf,
+        #[arg(long)]
+        collection: String,
+        query: String,
+        #[arg(long)]
+        limit: Option<usize>,
+        #[arg(long, value_enum, default_value_t = ExecutionDevice::Cpu)]
+        device: ExecutionDevice,
+    },
+    /// Evaluate the module's embedded regression cases.
+    Evaluate {
+        compiled_module: PathBuf,
+        #[arg(long)]
+        models: PathBuf,
+        #[arg(long, value_enum, default_value_t = ExecutionDevice::Cpu)]
+        device: ExecutionDevice,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Export deterministic positive pairs as JSON.
+    ExportPairs { path: PathBuf },
+    /// Export deterministic contrastive triplets as JSON.
+    ExportTriplets { path: PathBuf },
+}
+
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum ExecutionDevice {
     /// Use ONNX Runtime's CPU execution provider.
@@ -106,8 +164,19 @@ enum ExecutionDevice {
     Cuda,
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("error: {error}");
+            ExitCode::from(exit_code(error.as_ref()))
+        }
+    }
+}
+
+fn run() -> Result<(), Box<dyn std::error::Error>> {
     match Cli::parse().command {
+        Command::Module { command } => module_command(command)?,
         Command::InspectOnnx { model } => {
             let contract = inspect_model(model)?;
             println!(
@@ -160,6 +229,202 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+fn exit_code(error: &(dyn std::error::Error + 'static)) -> u8 {
+    if error.to_string() == "module evaluation regression" {
+        return 4;
+    }
+    if let Some(error) = error.downcast_ref::<semantix_module::ModuleError>() {
+        return match error {
+            semantix_module::ModuleError::Validation(_) | semantix_module::ModuleError::Toml(_) => {
+                2
+            }
+            semantix_module::ModuleError::Runtime(_) => 3,
+            semantix_module::ModuleError::CorruptArtifact(_) => 5,
+            _ => 1,
+        };
+    }
+    1
+}
+
+#[allow(clippy::too_many_lines)]
+fn module_command(command: ModuleCommand) -> Result<(), Box<dyn std::error::Error>> {
+    match command {
+        ModuleCommand::Validate { path } => {
+            let source = load_source(path)?;
+            validate_source(&source)?;
+            let document_count = semantix_module::generate_documents(&source).len();
+            println!("module: {} {}", source.manifest.id, source.manifest.version);
+            println!("collections: {}", source.collections.len());
+            println!(
+                "items: {}",
+                source
+                    .collections
+                    .iter()
+                    .map(|collection| collection.items.len())
+                    .sum::<usize>()
+            );
+            println!("semantic documents: {document_count}");
+            println!("evaluations: {}", source.evaluations.len());
+            println!(
+                "source hash: {}",
+                semantix_module::content_hash(&serde_json::to_vec(&source)?)
+            );
+        }
+        ModuleCommand::Compile {
+            path,
+            models,
+            output,
+            batch_size,
+            device,
+        } => {
+            let started = Instant::now();
+            let source = load_source(path)?;
+            validate_source(&source)?;
+            let registry = module_registry(models, &source.manifest.embedding.runtime, device)?;
+            let module = SemanticModuleCompiler::new(&registry)
+                .with_batch_size(batch_size)
+                .compile(source)?;
+            write_compiled(&output, &module)?;
+            println!("compiled: {}", output.display());
+            println!(
+                "module: {} {}",
+                module.header.module_id, module.header.module_version
+            );
+            println!("documents: {}", module.documents.len());
+            println!("dimensions: {}", module.header.embedding_dimensions);
+            println!("source hash: {}", module.header.source_hash);
+            println!("total: {}", format_duration(started.elapsed()));
+        }
+        ModuleCommand::Inspect { compiled_module } => {
+            let module = read_compiled(compiled_module)?;
+            println!(
+                "module: {} {}",
+                module.header.module_id, module.header.module_version
+            );
+            println!("format version: {}", module.header.format_version);
+            println!("embedding runtime: {}", module.header.embedding_runtime);
+            println!(
+                "embedding fingerprint: {}",
+                module.header.embedding_model_fingerprint
+            );
+            println!("dimensions: {}", module.header.embedding_dimensions);
+            println!("collections: {}", module.collections.len());
+            println!(
+                "items: {}",
+                module
+                    .collections
+                    .iter()
+                    .map(|collection| collection.items.len())
+                    .sum::<usize>()
+            );
+            println!("documents: {}", module.documents.len());
+            println!("evaluations: {}", module.evaluations.len());
+            println!("ranking: {:?}", module.header.ranking);
+            println!("source hash: {}", module.header.source_hash);
+            println!("artifact hash: {}", artifact_hash(&module)?);
+        }
+        ModuleCommand::Rank {
+            compiled_module,
+            models,
+            collection,
+            query,
+            limit,
+            device,
+        } => {
+            let module = LoadedSemanticModule::load(compiled_module)?;
+            let registry = module_registry(models, &module.header().embedding_runtime, device)?;
+            let collection = CollectionId::new(collection);
+            let result = module.rank(
+                &registry,
+                SemanticRankRequest {
+                    collection: &collection,
+                    query: &query,
+                    limit,
+                },
+            )?;
+            for (index, item) in result.items.iter().enumerate() {
+                println!("{}. {}  {:.3}", index + 1, item.item_id, item.score);
+                for evidence in &item.evidence {
+                    println!(
+                        "   {:?}{:?}  {:.3}",
+                        evidence.source_kind, evidence.source_index, evidence.weighted_score
+                    );
+                }
+            }
+            println!("Completion: {:?}", result.completion);
+            if let Some(margin) = result.trace.thresholds.first_to_second_margin {
+                println!("Margin: {margin:.3}");
+            }
+        }
+        ModuleCommand::Evaluate {
+            compiled_module,
+            models,
+            device,
+            json,
+        } => {
+            let module = LoadedSemanticModule::load(compiled_module)?;
+            let registry = module_registry(models, &module.header().embedding_runtime, device)?;
+            let report = semantix_eval::evaluate_module(&module, &registry);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("accuracy@1: {:.3}", report.metrics.accuracy_at_1);
+                println!("recall@k: {:.3}", report.metrics.recall_at_k);
+                println!("mrr: {:.3}", report.metrics.mean_reciprocal_rank);
+                println!("failures: {}", report.failures.len());
+                for failure in &report.failures {
+                    println!("- {}: {}", failure.case_id, failure.message);
+                }
+            }
+            if !report.failures.is_empty() {
+                return Err("module evaluation regression".into());
+            }
+        }
+        ModuleCommand::ExportPairs { path } => println!(
+            "{}",
+            serde_json::to_string_pretty(&export_pairs(&load_source(path)?))?
+        ),
+        ModuleCommand::ExportTriplets { path } => println!(
+            "{}",
+            serde_json::to_string_pretty(&export_triplets(&load_source(path)?))?
+        ),
+    }
+    Ok(())
+}
+
+fn module_registry(
+    package_path: PathBuf,
+    runtime_name: &str,
+    device: ExecutionDevice,
+) -> Result<RuntimeRegistry, Box<dyn std::error::Error>> {
+    // `--models` accepts either one model package or a directory containing a
+    // package named after the semantic module's configured embedding runtime.
+    let package_path = if ModelPackage::load(&package_path).is_ok() {
+        package_path
+    } else {
+        package_path.join(runtime_name)
+    };
+    let package = ModelPackage::load(&package_path)?;
+    let registration = package.registration();
+    let fingerprint = format!(
+        "{}:{}:{}",
+        registration.descriptor.id,
+        registration.descriptor.version,
+        semantix_module::content_hash(&std::fs::read(&registration.descriptor.source.path)?)
+    );
+    let TextRuntime {
+        runtime, model_id, ..
+    } = text_runtime(package_path, device)?;
+    let mut registry = RuntimeRegistry::new();
+    registry.register(RegisteredEmbeddingRuntime {
+        name: runtime_name.into(),
+        runtime: Arc::new(runtime),
+        model_id,
+        model_fingerprint: fingerprint,
+    })?;
+    Ok(registry)
 }
 
 fn run_text(

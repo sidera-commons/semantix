@@ -1,0 +1,41 @@
+[semantic_module]
+id = "example.reminders"
+version = "1.0.0"
+format_version = 1
+
+[embedding]
+runtime = "all-minilm-l6-v2"
+expected_dimensions = 384
+
+[ranking]
+document_limit = 32
+item_limit = 4
+aggregation = "weighted-max"
+minimum_score = 0.0
+
+[ranking.weights]
+description = 1.0
+example = 0.9
+
+[[collections]]
+id = "reminder-actions"
+
+[[collections.items]]
+id = "reminder.create"
+description = "Create a new reminder for an action at a specified time."
+examples = ["Remind me to take my medication on Thursday."]
+contrasts = ["Change the time of an existing reminder."]
+
+[collections.items.metadata]
+application_kind = "operation"
+application_ref = "reminder.create"
+
+[[collections.items]]
+id = "reminder.update"
+description = "Change the time or details of an existing reminder."
+examples = ["Move my reminder to Friday."]
+contrasts = ["Create a new reminder."]
+
+[collections.items.metadata]
+application_kind = "operation"
+application_ref = "reminder.update"

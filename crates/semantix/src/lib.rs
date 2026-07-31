@@ -6,6 +6,8 @@ pub use semantix_core::*;
 pub use semantix_adapters as adapters;
 #[cfg(feature = "decoders")]
 pub use semantix_decoders as decoders;
+#[cfg(feature = "module")]
+pub use semantix_module as module;
 #[cfg(feature = "ort")]
 pub use semantix_ort as ort;
 #[cfg(feature = "package")]

@@ -22,6 +22,7 @@ never expose backend-specific APIs.
 - `semantix-package`: declarative package manifest loading and validation.
 - `semantix-ort`: optional ONNX Runtime (`ort`) executor.
 - `semantix-eval`: deterministic conformance helpers.
+- `semantix-module`: compile and rank opaque semantic-module items with existing embedding runtimes.
 - `semantix-cli`: package inspection and local execution tooling.
 - `semantix`: convenience facade with opt-in backend features.
 

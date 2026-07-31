@@ -1,4 +1,20 @@
 //! Deterministic conformance helpers for Semantix.
+#![allow(missing_docs)] // Public report fields mirror stable JSON output.
+#![allow(
+    clippy::cast_precision_loss,
+    clippy::missing_errors_doc,
+    clippy::too_many_lines
+)]
+
+mod module_cases;
+mod module_report;
+mod module_runner;
+mod retrieval_metrics;
+
+pub use module_cases::ModuleEvaluationFailure;
+pub use module_report::ModuleEvaluationReport;
+pub use module_runner::evaluate_module;
+pub use retrieval_metrics::RetrievalMetrics;
 
 use semantix_core::{Result, RuntimeInput, SemanticRuntime, SemanticValue};
 

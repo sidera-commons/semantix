@@ -1,0 +1,7 @@
+[[cases]]
+id = "create-basic"
+collection = "reminder-actions"
+query = "Remind me to take my medication on Thursday."
+expected_item = "reminder.create"
+within_top_k = 1
+forbidden_top_1 = ["reminder.update"]

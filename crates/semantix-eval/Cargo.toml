@@ -9,6 +9,9 @@ description = "Conformance helpers for Semantix runtimes"
 
 [dependencies]
 semantix-core = { path = "../semantix-core", version = "0.1.0" }
+semantix-module = { path = "../semantix-module", version = "0.1.0" }
+serde = { workspace = true }
+serde_json = { workspace = true }
 
 [lints]
 workspace = true

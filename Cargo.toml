@@ -6,6 +6,7 @@ members = [
     "crates/semantix-decoders",
     "crates/semantix-package",
     "crates/semantix-eval",
+    "crates/semantix-module",
     "crates/semantix-ort",
     "crates/semantix-cli",
 ]
@@ -26,6 +27,7 @@ toml = "0.8"
 clap = { version = "4.5", features = ["derive"] }
 metrics = "0.24.6"
 tracing = "0.1.44"
+sha2 = "0.10"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
