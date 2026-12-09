@@ -55,13 +55,22 @@ pub fn inspect_model(path: impl AsRef<Path>) -> Result<OrtModelIo> {
 
 /// A CPU ONNX Runtime executor.
 #[derive(Clone, Debug, Default)]
-pub struct OrtExecutor;
+pub struct OrtExecutor {
+    intra_threads: Option<usize>,
+}
 
 impl OrtExecutor {
     /// Creates a CPU ONNX Runtime executor.
     #[must_use]
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    /// Caps the intra-op threads configured on loaded ONNX Runtime sessions.
+    #[must_use]
+    pub fn with_intra_threads(mut self, threads: usize) -> Self {
+        self.intra_threads = Some(threads);
+        self
     }
 }
 
@@ -78,10 +87,12 @@ impl ModelExecutor for OrtExecutor {
                 descriptor.source.format
             )));
         }
-        let session = ort::session::Session::builder()
-            .map_err(|error| ort_error(&error))?
-            .commit_from_file(&descriptor.source.path)
-            .map_err(|error| ort_error(&error))?;
+        let session = configure_intra_threads(
+            ort::session::Session::builder().map_err(|error| ort_error(&error))?,
+            self.intra_threads,
+        )?
+        .commit_from_file(&descriptor.source.path)
+        .map_err(|error| ort_error(&error))?;
         Ok(Box::new(OrtModel {
             session: Mutex::new(session),
         }))
@@ -96,6 +107,7 @@ impl ModelExecutor for OrtExecutor {
 #[derive(Clone, Debug)]
 pub struct CudaOrtExecutor {
     device_id: i32,
+    intra_threads: Option<usize>,
 }
 
 #[cfg(feature = "cuda")]
@@ -103,7 +115,17 @@ impl CudaOrtExecutor {
     /// Creates a CUDA executor for one CUDA device.
     #[must_use]
     pub fn new(device_id: i32) -> Self {
-        Self { device_id }
+        Self {
+            device_id,
+            intra_threads: None,
+        }
+    }
+
+    /// Caps the intra-op threads configured on loaded ONNX Runtime sessions.
+    #[must_use]
+    pub fn with_intra_threads(mut self, threads: usize) -> Self {
+        self.intra_threads = Some(threads);
+        self
     }
 }
 
@@ -124,8 +146,11 @@ impl ModelExecutor for CudaOrtExecutor {
         let provider = ort::ep::CUDA::default()
             .with_device_id(self.device_id)
             .build();
-        let session = ort::session::Session::builder()
-            .map_err(|error| ort_error(&error))?
+        let builder = configure_intra_threads(
+            ort::session::Session::builder().map_err(|error| ort_error(&error))?,
+            self.intra_threads,
+        )?;
+        let session = builder
             .with_execution_providers([provider])
             .map_err(|error| SemanticError::Backend(error.to_string()))?
             .commit_from_file(&descriptor.source.path)
@@ -134,6 +159,23 @@ impl ModelExecutor for CudaOrtExecutor {
             session: Mutex::new(session),
         }))
     }
+}
+
+fn configure_intra_threads(
+    builder: ort::session::builder::SessionBuilder,
+    intra_threads: Option<usize>,
+) -> Result<ort::session::builder::SessionBuilder> {
+    let Some(threads) = intra_threads else {
+        return Ok(builder);
+    };
+    if threads == 0 {
+        return Err(SemanticError::InvalidInput(
+            "ORT intra_threads must be at least 1".into(),
+        ));
+    }
+    builder
+        .with_intra_threads(threads)
+        .map_err(|error| SemanticError::Backend(error.to_string()))
 }
 
 struct OrtModel {
@@ -243,4 +285,33 @@ fn model_output(outlet: &ort::value::Outlet) -> Result<OrtTensorInfo> {
 
 fn ort_error(error: &ort::Error) -> SemanticError {
     SemanticError::Backend(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::BTreeMap, path::PathBuf};
+
+    use semantix_core::{ModelDescriptor, ModelExecutor, ModelSource, SemanticError};
+
+    use super::OrtExecutor;
+
+    #[test]
+    fn rejects_zero_intra_threads() {
+        let descriptor = ModelDescriptor {
+            id: "test".into(),
+            version: "1".into(),
+            source: ModelSource {
+                path: PathBuf::from("unused.onnx"),
+                format: "onnx".into(),
+            },
+            inputs: vec![],
+            outputs: vec![],
+            metadata: BTreeMap::new(),
+        };
+        assert!(matches!(
+            OrtExecutor::new().with_intra_threads(0).load(&descriptor),
+            Err(SemanticError::InvalidInput(message))
+                if message == "ORT intra_threads must be at least 1"
+        ));
+    }
 }

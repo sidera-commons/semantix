@@ -16,6 +16,7 @@ module = ["dep:semantix-module"]
 ort = ["dep:semantix-ort"]
 cuda = ["ort", "semantix-ort/cuda"]
 hf-tokenizers = ["adapters", "semantix-adapters/hf-tokenizers"]
+text-embeddings = ["ort", "hf-tokenizers", "package", "decoders"]
 metrics = ["semantix-core/metrics"]
 tracing = ["semantix-core/tracing"]
 

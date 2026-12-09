@@ -357,13 +357,14 @@ impl SemanticRuntimeBuilder {
 }
 
 fn observe_execution_stage<T>(backend: &str, stage: &'static str, result: Result<T>) -> Result<T> {
-    result.inspect_err(|_error| {
+    result.inspect_err(|error| {
+        let _ = error;
         record_execution_failure(backend, stage);
         #[cfg(feature = "tracing")]
         tracing::debug!(
             target: "semantix::runtime",
             stage,
-            error = %_error,
+            error = %error,
             "semantic runtime execution failed"
         );
     })

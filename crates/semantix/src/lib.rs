@@ -12,3 +12,18 @@ pub use semantix_module as module;
 pub use semantix_ort as ort;
 #[cfg(feature = "package")]
 pub use semantix_package as package;
+
+#[cfg(all(
+    feature = "ort",
+    feature = "hf-tokenizers",
+    feature = "package",
+    feature = "decoders"
+))]
+pub mod text_embeddings;
+#[cfg(all(
+    feature = "ort",
+    feature = "hf-tokenizers",
+    feature = "package",
+    feature = "decoders"
+))]
+pub use text_embeddings::{PackageEmbedder, TextPackageRuntime};

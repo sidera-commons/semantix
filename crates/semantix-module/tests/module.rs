@@ -181,7 +181,7 @@ fn compiles_serializes_and_ranks_with_evidence() {
         )
         .unwrap();
     assert_eq!(result.items[0].item_id.as_str(), "reminder.create");
-    assert!(!result.items[0].evidence.is_empty());
+    assert_ne!(result.items[0].evidence.len(), 0);
     assert_eq!(
         result.items[0]
             .metadata

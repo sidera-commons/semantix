@@ -24,7 +24,7 @@ never expose backend-specific APIs.
 - `semantix-eval`: deterministic conformance helpers.
 - `semantix-module`: compile and rank opaque semantic-module items with existing embedding runtimes.
 - `semantix-cli`: package inspection and local execution tooling.
-- `semantix`: convenience facade with opt-in backend features.
+- `semantix`: convenience facade with opt-in backend features (`text-embeddings` exposes `PackageEmbedder` and `TextPackageRuntime`).
 
 See [the v0 project brief](docs/v0-project.md) for scope and architecture.
 See [model packages](docs/model-packages.md) and the [v0 research record](docs/research.md)
@@ -33,3 +33,12 @@ See [local benchmarks](docs/benchmarks.md) for the repeatable CPU and CUDA
 batching baseline.
 See [observability](docs/observability.md) for opt-in `tracing` and `metrics`
 integration in standalone applications.
+
+## License
+
+Licensed under either of:
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT license ([LICENSE-MIT](LICENSE-MIT))
+
+at your option.

@@ -8,20 +8,17 @@ use std::{
 };
 
 use clap::{Parser, Subcommand, ValueEnum};
-use semantix_adapters::{HfTokenizerAdapter, TokenTensorType};
+use semantix::{PackageEmbedder, TextPackageRuntime};
 use semantix_core::{
-    ExecutionTimings, ModelExecutor, OutputDecoder, ProfiledSemanticResult, RuntimeInput,
-    SemanticResult, SemanticRuntime, SemanticValue, Tensor, TensorData,
+    ExecutionTimings, ModelExecutor, RuntimeInput, SemanticValue, Tensor, TensorData,
 };
-use semantix_decoders::{
-    Embedder, MeanPoolingEmbeddingDecoder, TensorDecoder, cosine_similarity, rank_candidates,
-};
+use semantix_decoders::{cosine_similarity, rank_candidates};
 use semantix_module::{
     CollectionId, LoadedSemanticModule, RegisteredEmbeddingRuntime, RuntimeRegistry,
     SemanticModuleCompiler, SemanticRankRequest, artifact_hash, export_pairs, export_triplets,
     load_source, read_compiled, validate_source, write_compiled,
 };
-use semantix_ort::{OrtExecutor, OrtTensorInfo, inspect_model};
+use semantix_ort::{OrtExecutor, inspect_model};
 use semantix_package::ModelPackage;
 
 /// Inspects and validates local Semantix model packages.
@@ -198,7 +195,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             left,
             right,
             device,
-        } => compare_text(package, left, right, device)?,
+        } => compare_text(package, &left, &right, device)?,
         Command::Rank {
             package,
             query,
@@ -414,13 +411,12 @@ fn module_registry(
         registration.descriptor.version,
         semantix_module::content_hash(&std::fs::read(&registration.descriptor.source.path)?)
     );
-    let TextRuntime {
-        runtime, model_id, ..
-    } = text_runtime(package_path, device)?;
+    let text_pkg = TextPackageRuntime::load_with_executor(package_path, executor_for(device)?)?;
+    let model_id = text_pkg.model_id().to_owned();
     let mut registry = RuntimeRegistry::new();
     registry.register(RegisteredEmbeddingRuntime {
         name: runtime_name.into(),
-        runtime: Arc::new(runtime),
+        runtime: Arc::new(text_pkg.into_runtime()),
         model_id,
         model_fingerprint: fingerprint,
     })?;
@@ -433,10 +429,10 @@ fn run_text(
     show: usize,
     device: ExecutionDevice,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let TextRuntime {
-        runtime, model_id, ..
-    } = text_runtime(package_path, device)?;
-    let result = runtime.execute(&model_id, RuntimeInput::Text(text))?;
+    let text_pkg = TextPackageRuntime::load_with_executor(package_path, executor_for(device)?)?;
+    let result = text_pkg
+        .runtime()
+        .execute(text_pkg.model_id(), RuntimeInput::Text(text))?;
     println!("model: {} {}", result.model_id, result.model_version);
     println!("backend: {}", result.backend);
     match result.value {
@@ -458,20 +454,15 @@ fn run_text(
 
 fn compare_text(
     package_path: PathBuf,
-    left: String,
-    right: String,
+    left: &str,
+    right: &str,
     device: ExecutionDevice,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let TextRuntime {
-        runtime,
-        model_id,
-        backend,
-        ..
-    } = text_runtime(package_path, device)?;
-    let left = execute_embedding(&runtime, &model_id, left)?;
-    let right = execute_embedding(&runtime, &model_id, right)?;
-    println!("model: {model_id}");
-    println!("backend: {backend}");
+    let embedder = PackageEmbedder::load_with_executor(package_path, executor_for(device)?, 1)?;
+    let left = embedder.embed_text(left)?;
+    let right = embedder.embed_text(right)?;
+    println!("model: {}", embedder.model_id());
+    println!("backend: {}", embedder.backend());
     println!("embedding dimensions: {}", left.len());
     println!(
         "cosine similarity: {:.6}",
@@ -487,16 +478,11 @@ fn rank_text(
     device: ExecutionDevice,
     batch_size: usize,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let TextRuntime {
-        runtime,
-        model_id,
-        backend,
-        fixed_batch_size,
-    } = text_runtime(package_path, device)?;
-    let mut embedder = RuntimeEmbedder::new(runtime, model_id, batch_size, fixed_batch_size)?;
+    let mut embedder =
+        PackageEmbedder::load_with_executor(package_path, executor_for(device)?, batch_size)?;
     let ranked = rank_candidates(&mut embedder, query, candidates)?;
-    println!("model: {}", embedder.model_id);
-    println!("backend: {backend}");
+    println!("model: {}", embedder.model_id());
+    println!("backend: {}", embedder.backend());
     println!("batch size: {}", embedder.effective_batch_size());
     println!();
     for (index, candidate) in ranked.iter().enumerate() {
@@ -519,18 +505,16 @@ fn benchmark_text(
     }
 
     let load_started = Instant::now();
-    let TextRuntime {
-        runtime,
-        model_id,
-        backend,
-        fixed_batch_size,
-    } = text_runtime(package_path, device)?;
+    let mut embedder = PackageEmbedder::load_with_executor(package_path, executor_for(device)?, 1)?;
     let load_time = load_started.elapsed();
 
-    let query_embedding = execute_embedding(&runtime, &model_id, BENCHMARK_QUERY)?;
-    let candidate_embedding = execute_embedding(&runtime, &model_id, BENCHMARK_CANDIDATE)?;
+    let query_embedding = embedder.embed_text(BENCHMARK_QUERY)?;
+    let candidate_embedding = embedder.embed_text(BENCHMARK_CANDIDATE)?;
     let embedding_timings = mean_timings(iterations, || {
-        execute_embedding_profiled(&runtime, &model_id, BENCHMARK_QUERY).map(|(_, timings)| timings)
+        embedder
+            .embed_text_profiled(BENCHMARK_QUERY)
+            .map(|(_, timings)| timings)
+            .map_err(|error| Box::new(error) as Box<dyn std::error::Error>)
     })?;
     let compare_time = mean_duration(iterations, || {
         cosine_similarity(&query_embedding, &candidate_embedding)
@@ -539,7 +523,6 @@ fn benchmark_text(
 
     let candidates_100 = benchmark_candidates(100);
     let candidates_1_000 = benchmark_candidates(1_000);
-    let mut embedder = RuntimeEmbedder::new(runtime, model_id, 1, fixed_batch_size)?;
     let rank_100_sequential_time = mean_duration(iterations, || {
         rank_candidates(&mut embedder, BENCHMARK_QUERY, &candidates_100)
             .map_err(|error| Box::new(error) as Box<dyn std::error::Error>)
@@ -559,8 +542,8 @@ fn benchmark_text(
             .map_err(|error| Box::new(error) as Box<dyn std::error::Error>)
     })?;
 
-    println!("model: {}", embedder.model_id);
-    println!("backend: {backend}");
+    println!("model: {}", embedder.model_id());
+    println!("backend: {}", embedder.backend());
     println!("iterations: {iterations}");
     println!("batched rank size: {effective_batch_size}");
     println!();
@@ -671,193 +654,6 @@ fn format_duration(duration: Duration) -> String {
     }
 }
 
-struct TextRuntime {
-    runtime: SemanticRuntime,
-    model_id: String,
-    backend: String,
-    fixed_batch_size: Option<usize>,
-}
-
-struct RuntimeEmbedder {
-    runtime: SemanticRuntime,
-    model_id: String,
-    batch_size: usize,
-    fixed_batch_size: Option<usize>,
-}
-
-impl RuntimeEmbedder {
-    fn new(
-        runtime: SemanticRuntime,
-        model_id: String,
-        batch_size: usize,
-        fixed_batch_size: Option<usize>,
-    ) -> Result<Self, Box<dyn std::error::Error>> {
-        if batch_size == 0 {
-            return Err("`--batch-size` must be at least 1".into());
-        }
-        Ok(Self {
-            runtime,
-            model_id,
-            batch_size,
-            fixed_batch_size,
-        })
-    }
-
-    fn set_batch_size(&mut self, batch_size: usize) -> Result<(), Box<dyn std::error::Error>> {
-        if batch_size == 0 {
-            return Err("`--batch-size` must be at least 1".into());
-        }
-        self.batch_size = batch_size;
-        Ok(())
-    }
-
-    fn effective_batch_size(&self) -> usize {
-        self.fixed_batch_size.unwrap_or(self.batch_size)
-    }
-}
-
-impl Embedder for RuntimeEmbedder {
-    fn embed(&mut self, text: &str) -> semantix_core::Result<Vec<f32>> {
-        let SemanticResult { value, .. } = self
-            .runtime
-            .execute(&self.model_id, RuntimeInput::Text(text.into()))?;
-        let SemanticValue::Embedding(embedding) = value else {
-            return Err(semantix_core::SemanticError::InvalidInput(
-                "`rank` requires the `embedding-mean-pool` decoder".into(),
-            ));
-        };
-        Ok(embedding.values)
-    }
-
-    fn embed_batch(&mut self, texts: &[String]) -> semantix_core::Result<Vec<Vec<f32>>> {
-        if texts.is_empty() {
-            return Err(semantix_core::SemanticError::InvalidInput(
-                "text batch cannot be empty".into(),
-            ));
-        }
-        let batch_size = self.effective_batch_size();
-        let mut embeddings = Vec::with_capacity(texts.len());
-        for chunk in texts.chunks(batch_size) {
-            let expected = chunk.len();
-            let mut batch = chunk.to_vec();
-            if let Some(fixed_batch_size) = self.fixed_batch_size
-                && batch.len() < fixed_batch_size
-            {
-                let padding_text = batch.last().cloned().expect("non-empty candidate chunk");
-                batch.resize(fixed_batch_size, padding_text);
-            }
-            let model_input_count = batch.len();
-            let values = execute_embeddings(&self.runtime, &self.model_id, batch)
-                .map_err(|error| semantix_core::SemanticError::InvalidInput(error.to_string()))?;
-            if values.len() != model_input_count {
-                return Err(semantix_core::SemanticError::InvalidInput(format!(
-                    "batch execution returned {} embeddings for {} model inputs",
-                    values.len(),
-                    model_input_count
-                )));
-            }
-            embeddings.extend(values.into_iter().take(expected));
-        }
-        Ok(embeddings)
-    }
-}
-
-fn execute_embedding(
-    runtime: &SemanticRuntime,
-    model_id: &str,
-    text: impl Into<String>,
-) -> Result<Vec<f32>, Box<dyn std::error::Error>> {
-    let SemanticResult { value, .. } =
-        runtime.execute(model_id, RuntimeInput::Text(text.into()))?;
-    let SemanticValue::Embedding(embedding) = value else {
-        return Err("`compare` requires the `embedding-mean-pool` decoder".into());
-    };
-    Ok(embedding.values)
-}
-
-fn execute_embedding_profiled(
-    runtime: &SemanticRuntime,
-    model_id: &str,
-    text: impl Into<String>,
-) -> Result<(Vec<f32>, ExecutionTimings), Box<dyn std::error::Error>> {
-    let ProfiledSemanticResult {
-        result: SemanticResult { value, .. },
-        timings,
-    } = runtime.execute_profiled(model_id, RuntimeInput::Text(text.into()))?;
-    let SemanticValue::Embedding(embedding) = value else {
-        return Err("`benchmark` requires the `embedding-mean-pool` decoder".into());
-    };
-    Ok((embedding.values, timings))
-}
-
-fn execute_embeddings(
-    runtime: &SemanticRuntime,
-    model_id: &str,
-    texts: Vec<String>,
-) -> Result<Vec<Vec<f32>>, Box<dyn std::error::Error>> {
-    let SemanticResult { value, .. } = runtime.execute(model_id, RuntimeInput::TextBatch(texts))?;
-    embedding_values(value)
-}
-
-fn embedding_values(value: SemanticValue) -> Result<Vec<Vec<f32>>, Box<dyn std::error::Error>> {
-    match value {
-        SemanticValue::Embedding(embedding) => Ok(vec![embedding.values]),
-        SemanticValue::Embeddings(embeddings) => Ok(embeddings.values),
-        _ => Err("`rank` requires the `embedding-mean-pool` decoder".into()),
-    }
-}
-
-fn text_runtime(
-    package_path: PathBuf,
-    device: ExecutionDevice,
-) -> Result<TextRuntime, Box<dyn std::error::Error>> {
-    let executor = executor_for(device)?;
-    let backend = executor.backend_name().to_owned();
-    let package = ModelPackage::load(package_path)?;
-    let registration = package.registration().clone();
-    let model_id = registration.descriptor.id.clone();
-    let decoder_name = registration.decoder.clone();
-    let output = registration
-        .descriptor
-        .outputs
-        .first()
-        .ok_or("model package must declare at least one output")?
-        .name
-        .clone();
-    let sequence_length = fixed_sequence_length(&registration)?;
-    let input_contract = inspect_model(&registration.descriptor.source.path)?;
-    let (input_ids_type, attention_mask_type, token_type_ids_name) =
-        input_tensor_types(&input_contract.inputs)?;
-    let fixed_batch_size = fixed_input_batch_size(&input_contract.inputs)?;
-    let tokenizer_path = package.root().join("tokenizer.json");
-    let tokenizer = match sequence_length {
-        Some(sequence_length) => {
-            HfTokenizerAdapter::from_file_with_fixed_length(tokenizer_path, sequence_length)?
-        }
-        None => HfTokenizerAdapter::from_file(tokenizer_path)?,
-    }
-    .with_tensor_names("input_ids", "attention_mask", token_type_ids_name)
-    .with_tensor_types(input_ids_type, attention_mask_type);
-    let decoder: Arc<dyn OutputDecoder> = match decoder_name.as_str() {
-        "tensor" => Arc::new(TensorDecoder::new(output)),
-        "embedding-mean-pool" => {
-            Arc::new(MeanPoolingEmbeddingDecoder::new(output, "attention_mask"))
-        }
-        unsupported => return Err(format!("unsupported CLI decoder `{unsupported}`").into()),
-    };
-    let runtime = SemanticRuntime::builder(executor)
-        .register_adapter("hf-tokenizer", Arc::new(tokenizer))?
-        .register_decoder(decoder_name, decoder)?
-        .register_model(registration)?
-        .build()?;
-    Ok(TextRuntime {
-        runtime,
-        model_id,
-        backend,
-        fixed_batch_size,
-    })
-}
-
 #[allow(clippy::unnecessary_wraps)] // The non-CUDA build rejects CUDA before model loading.
 fn executor_for(
     device: ExecutionDevice,
@@ -875,77 +671,6 @@ fn executor_for(
             }
         }
     }
-}
-
-fn input_tensor_types(
-    inputs: &[OrtTensorInfo],
-) -> Result<(TokenTensorType, TokenTensorType, Option<String>), Box<dyn std::error::Error>> {
-    let ids = inputs
-        .iter()
-        .find(|input| input.name == "input_ids")
-        .ok_or("ONNX graph has no `input_ids` input")?;
-    let mask = inputs
-        .iter()
-        .find(|input| input.name == "attention_mask")
-        .ok_or("ONNX graph has no `attention_mask` input")?;
-    let input_ids_type = ort_token_type(ids)?;
-    let token_type_ids_name = match inputs.iter().find(|input| input.name == "token_type_ids") {
-        Some(token_type_ids) if ort_token_type(token_type_ids)? != input_ids_type => {
-            return Err("`token_type_ids` must have the same numeric type as `input_ids`".into());
-        }
-        Some(token_type_ids) => Some(token_type_ids.name.clone()),
-        None => None,
-    };
-    Ok((input_ids_type, ort_token_type(mask)?, token_type_ids_name))
-}
-
-fn fixed_input_batch_size(
-    inputs: &[OrtTensorInfo],
-) -> Result<Option<usize>, Box<dyn std::error::Error>> {
-    let mut dimensions = Vec::new();
-    for name in ["input_ids", "attention_mask", "token_type_ids"] {
-        let Some(input) = inputs.iter().find(|input| input.name == name) else {
-            continue;
-        };
-        dimensions.push(
-            input
-                .shape
-                .first()
-                .copied()
-                .ok_or_else(|| format!("ONNX input `{name}` has no batch dimension"))?,
-        );
-    }
-    let Some(first) = dimensions.first().copied() else {
-        return Err("ONNX graph has no transformer text inputs".into());
-    };
-    if dimensions.iter().any(|dimension| *dimension != first) {
-        return Err("transformer inputs must declare matching batch dimensions".into());
-    }
-    Ok(first)
-}
-
-fn ort_token_type(input: &OrtTensorInfo) -> Result<TokenTensorType, Box<dyn std::error::Error>> {
-    match input.element_type.as_str() {
-        "Int64" => Ok(TokenTensorType::I64),
-        "Float32" => Ok(TokenTensorType::F32),
-        unexpected => Err(format!(
-            "unsupported tensor type `{unexpected}` for `{}`",
-            input.name
-        )
-        .into()),
-    }
-}
-
-fn fixed_sequence_length(
-    registration: &semantix_core::ModelRegistration,
-) -> Result<Option<usize>, Box<dyn std::error::Error>> {
-    let input = registration
-        .descriptor
-        .inputs
-        .iter()
-        .find(|input| input.name == "input_ids")
-        .ok_or("model package must declare an `input_ids` input")?;
-    Ok(input.shape.get(1).and_then(|dimension| *dimension))
 }
 
 fn print_tensor_summary(tensor: &Tensor, show: usize) {

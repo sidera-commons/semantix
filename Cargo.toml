@@ -17,7 +17,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/semantix-rs/semantix"
+repository = "https://github.com/sidera-commons/semantix"
 
 [workspace.dependencies]
 serde = { version = "1.0", features = ["derive"] }

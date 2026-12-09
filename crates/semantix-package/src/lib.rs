@@ -3,7 +3,7 @@
 use std::{
     collections::BTreeMap,
     fs,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 use semantix_core::{
@@ -30,18 +30,7 @@ impl ModelPackage {
         let text = fs::read_to_string(&manifest_path)?;
         let manifest: Manifest = toml::from_str(&text)
             .map_err(|error| SemanticError::InvalidManifest(error.to_string()))?;
-        let asset = root.join(&manifest.model.path);
-        if !asset.starts_with(&root) {
-            return Err(SemanticError::InvalidManifest(
-                "model.path must stay inside its package".into(),
-            ));
-        }
-        if !asset.is_file() {
-            return Err(SemanticError::InvalidManifest(format!(
-                "model asset `{}` does not exist",
-                asset.display()
-            )));
-        }
+        let asset = resolve_package_asset(&root, &manifest.model.path, "model.path")?;
         if manifest.model.id.trim().is_empty()
             || manifest.model.version.trim().is_empty()
             || manifest.adapter.trim().is_empty()
@@ -80,6 +69,16 @@ impl ModelPackage {
     #[must_use]
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Resolves and canonicalizes a relative asset file contained inside this package.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `relative` is absolute, traverses parent directories, does not exist
+    /// as a regular file, or resolves via symlink outside the package root.
+    pub fn resolve_file(&self, relative: impl AsRef<Path>) -> Result<PathBuf> {
+        resolve_package_asset(&self.root, relative.as_ref(), "package asset")
     }
 
     /// Runtime registration configured by this package.
@@ -137,19 +136,73 @@ impl From<ManifestIo> for ModelOutput {
     }
 }
 
+fn resolve_package_asset(root: &Path, relative: &Path, label: &str) -> Result<PathBuf> {
+    if relative.as_os_str().is_empty()
+        || relative.components().any(|component| {
+            matches!(
+                component,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+    {
+        return Err(SemanticError::InvalidManifest(format!(
+            "{label} must stay inside its package"
+        )));
+    }
+    let candidate = root.join(relative);
+    if !candidate.is_file() {
+        return Err(SemanticError::InvalidManifest(format!(
+            "model asset `{}` does not exist",
+            candidate.display()
+        )));
+    }
+    let canonical = candidate.canonicalize()?;
+    if !canonical.starts_with(root) {
+        return Err(SemanticError::InvalidManifest(format!(
+            "{label} must stay inside its package"
+        )));
+    }
+    Ok(canonical)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn rejects_assets_outside_package() {
         let parent = std::env::temp_dir().join(format!("semantix-package-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&parent);
         let package = parent.join("package");
         fs::create_dir_all(&package).unwrap();
-        fs::write(package.join("model.toml"), "adapter = 'raw'\ndecoder = 'tensor'\n[model]\nid = 'test'\nversion = '1'\npath = '../outside.onnx'\nformat = 'onnx'\n").unwrap();
+        let outside = parent.join("outside.onnx");
+        fs::write(&outside, b"not-an-onnx").unwrap();
+        fs::write(
+            package.join("model.toml"),
+            "adapter = 'raw'\ndecoder = 'tensor'\n[model]\nid = 'test'\nversion = '1'\npath = '../outside.onnx'\nformat = 'onnx'\n",
+        )
+        .unwrap();
         assert!(matches!(
             ModelPackage::load(&package),
-            Err(SemanticError::InvalidManifest(_))
+            Err(SemanticError::InvalidManifest(message))
+                if message.contains("must stay inside its package")
         ));
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, package.join("link.onnx")).unwrap();
+            fs::write(
+                package.join("model.toml"),
+                "adapter = 'raw'\ndecoder = 'tensor'\n[model]\nid = 'test'\nversion = '1'\npath = 'link.onnx'\nformat = 'onnx'\n",
+            )
+            .unwrap();
+            assert!(matches!(
+                ModelPackage::load(&package),
+                Err(SemanticError::InvalidManifest(message))
+                    if message.contains("must stay inside its package")
+            ));
+        }
+
         fs::remove_dir_all(parent).unwrap();
     }
 }
